@@ -3,30 +3,70 @@ from __future__ import annotations
 import argparse
 import getpass
 import logging
+import os
 import secrets
+import shutil
+import stat
 import sys
 from datetime import date, datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import yaml
 
 from .config import load_config
-from .models import AlertPayload, HKT
+from .models import AlertPayload, HKT, normalize_time_str
 from .monitor import ReservationStatusMonitor
 from .notifier import Notifier
 from .planner import candidate_play_dates
 from .store import StateStore
 
 
+def _parse_courses_input(raw_text: str) -> List[str]:
+    cleaned = raw_text.strip()
+    if not cleaned:
+        return ["South"]
+    if cleaned.lower() in {"all", "any", "*"}:
+        return ["South", "North", "East"]
+    mapping = {"south": "South", "north": "North", "east": "East"}
+    out: List[str] = []
+    for part in cleaned.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        norm = mapping.get(p.lower(), p)
+        if norm not in out:
+            out.append(norm)
+    return out or ["South"]
+
+
 def _run_init_wizard(base_dir: Path) -> int:
     """Interactive 30-second setup wizard creating config/config.yaml and chmod-600 .env."""
     print("\n=== KSC Tee-Time Monitor — Interactive Setup ===\n")
-    course = input("Target course [South / North / East] (default: South): ").strip() or "South"
-    earliest = input("Earliest tee time HH:MM (default: 07:30): ").strip() or "07:30"
-    latest = input("Latest tee time HH:MM (default: 07:48): ").strip() or "07:48"
-    days_choice = input("Days to monitor [all / weekdays] (default: all): ").strip().lower() or "all"
-    allowed_days = [0, 1, 2, 3, 4] if days_choice == "weekdays" else [0, 1, 2, 3, 4, 5, 6]
+    course_in = input("Target course(s) [South / North / East / South,North / All] (default: South): ")
+    courses = _parse_courses_input(course_in)
+    players_raw = input("Minimum open spots to trigger alert [1-4] (default: 1): ").strip() or "1"
+    try:
+        players = max(1, min(4, int(players_raw)))
+    except ValueError:
+        players = 1
+
+    earliest = normalize_time_str(input("Earliest tee time HH:MM (default: 07:30): ").strip() or "07:30")
+    latest = normalize_time_str(input("Latest tee time HH:MM (default: 07:48): ").strip() or "07:48")
+    if earliest == "07:30" and latest == "07:48":
+        preferred_times = ["07:48", "07:39", "07:30"]
+    elif earliest == latest:
+        preferred_times = [earliest]
+    else:
+        preferred_times = [latest, earliest]
+
+    days_choice = input("Days to monitor [all / weekdays / weekends] (default: all): ").strip().lower() or "all"
+    if days_choice == "weekdays":
+        allowed_days = [0, 1, 2, 3, 4]
+    elif days_choice == "weekends":
+        allowed_days = [5, 6]
+    else:
+        allowed_days = [0, 1, 2, 3, 4, 5, 6]
 
     mode = input("Android runtime [emulator / usb] (default: emulator): ").strip().lower() or "emulator"
     on_demand = mode != "usb"
@@ -53,9 +93,12 @@ def _run_init_wizard(base_dir: Path) -> int:
         raw = yaml.safe_load(fh) or {}
 
     raw.setdefault("booking", {})
-    raw["booking"]["course"] = course
+    raw["booking"]["course"] = courses[0]
+    raw["booking"]["courses"] = courses
+    raw["booking"]["players"] = players
     raw["booking"]["earliest_time"] = earliest
     raw["booking"]["latest_time"] = latest
+    raw["booking"]["preferred_times"] = preferred_times
     raw["booking"]["allowed_weekdays"] = allowed_days
     raw.setdefault("driver", {})
     raw["driver"]["on_demand_emulator"] = on_demand
@@ -83,13 +126,106 @@ def _run_init_wizard(base_dir: Path) -> int:
     print("\n=== Setup Saved! ===")
     print(f"  Config:     {cfg_path}")
     print(f"  Secrets:    {env_path} (chmod 600)")
+    print(f"  Courses:    {', '.join(courses)} (min {players} spot(s), {earliest}-{latest})")
     print(f"  ntfy Topic: {ntfy_topic}")
     print("\nNext steps:")
     print(f"  1. Install the free 'ntfy' app on your phone and subscribe to topic: {ntfy_topic}")
-    print("  2. Test push delivery:   python3 -m ksc_monitor test-notify")
-    print("  3. Run one live scan:    python3 -m ksc_monitor scan-once")
-    print("  4. Start 24/7 monitor:   python3 -m ksc_monitor monitor")
+    print("  2. Verify environment:   ksc-monitor doctor")
+    print("  3. Test push delivery:   ksc-monitor test-notify")
+    print("  4. Run one live scan:    ksc-monitor scan-once")
+    print("  5. Start 24/7 monitor:   bash scripts/install_service.sh")
     return 0
+
+
+def run_doctor_checks(config_path: str, env_file: Optional[str] = None) -> Tuple[List[Tuple[str, str, str]], int]:
+    """Run environment and configuration preflight checks. Returns ([(status, name, detail)], fail_count)."""
+    results: List[Tuple[str, str, str]] = []
+
+    def add(status: str, name: str, detail: str) -> None:
+        results.append((status, name, detail))
+
+    py_ok = sys.version_info >= (3, 8)
+    add("PASS" if py_ok else "FAIL", "Python", f"{sys.version.split()[0]} ({sys.executable})")
+
+    try:
+        cfg = load_config(config_path, env_file=env_file)
+        add(
+            "PASS",
+            "Config",
+            f"Loaded {cfg.config_path} | Courses={', '.join(cfg.booking.target_courses)} | {cfg.booking.earliest_time}-{cfg.booking.latest_time}",
+        )
+    except Exception as exc:
+        add("FAIL", "Config", f"Failed to load {config_path}: {exc}")
+        return results, 1
+
+    if cfg.schedule.allow_session_takeover:
+        add("WARN", "Phone Safety", "allow_session_takeover is True (monitor will kick your phone!). Recommend false.")
+    else:
+        add("PASS", "Phone Safety", "allow_session_takeover=false (never interrupts your phone session/queue)")
+
+    env_path = cfg.env_path
+    if env_path and env_path.exists():
+        mode = stat.S_IMODE(env_path.stat().st_mode)
+        if mode & 0o077:
+            add("WARN", ".env Permissions", f"{env_path} is mode {oct(mode)}; tighten with `chmod 600 {env_path}`")
+        else:
+            add("PASS", ".env Permissions", f"{env_path} exists (mode {oct(mode)})")
+    else:
+        add("WARN", ".env File", f"{env_path} not found. Run `ksc-monitor init` to create it.")
+
+    if cfg.credentials.username and cfg.credentials.password:
+        add("PASS", "JCKSC Login", "KSC_USERNAME and KSC_PASSWORD configured for safe auto re-login")
+    else:
+        add("WARN", "JCKSC Login", "KSC_USERNAME/KSC_PASSWORD not set in .env (auto re-login disabled)")
+
+    if cfg.notifications.ntfy_enabled:
+        if cfg.notifications.ntfy_topic:
+            add("PASS", "ntfy Alerts", f"Enabled (topic configured on {cfg.notifications.ntfy_server})")
+        else:
+            add("FAIL", "ntfy Alerts", "ntfy_enabled=true but NTFY_TOPIC is empty in .env")
+    if cfg.notifications.gmail_enabled:
+        if cfg.notifications.gmail_from and cfg.notifications.gmail_to and cfg.notifications.gmail_app_password:
+            add("PASS", "Gmail Alerts", f"Enabled ({cfg.notifications.gmail_from} -> {cfg.notifications.gmail_to})")
+        else:
+            add("FAIL", "Gmail Alerts", "gmail_enabled=true but GMAIL_FROM/TO/APP_PASSWORD missing in .env")
+    if not (cfg.notifications.ntfy_enabled or cfg.notifications.gmail_enabled or cfg.notifications.whatsapp_enabled):
+        add("WARN", "Notifications", "No alert channels enabled (log-only mode)")
+
+    sdk_root = Path(os.environ.get("ANDROID_HOME", os.path.expanduser("~/Android/Sdk")))
+    adb_bin = sdk_root / "platform-tools" / "adb"
+    adb_found = str(adb_bin) if adb_bin.exists() else shutil.which("adb")
+    if adb_found:
+        add("PASS", "ADB", adb_found)
+    else:
+        add("FAIL", "ADB", "adb not found. Run `bash scripts/setup_android_env.sh` or install Android platform-tools.")
+
+    if cfg.driver.on_demand_emulator:
+        java_found = shutil.which("java")
+        add("PASS" if java_found else "WARN", "Java", java_found or "java not in PATH (needed by sdkmanager/avdmanager)")
+
+        kvm = Path("/dev/kvm")
+        if kvm.exists() and os.access(kvm, os.R_OK | os.W_OK):
+            add("PASS", "KVM Virtualization", "/dev/kvm readable & writable")
+        elif kvm.exists():
+            add("FAIL", "KVM Virtualization", "/dev/kvm exists but lacks r/w permission (fix: `sudo usermod -aG kvm $USER`)")
+        else:
+            add("FAIL", "KVM Virtualization", "/dev/kvm not found (use a KVM host, or switch to a USB Android phone)")
+
+        emu_bin = sdk_root / "emulator" / "emulator"
+        emu_found = str(emu_bin) if emu_bin.exists() else shutil.which("emulator")
+        add("PASS" if emu_found else "FAIL", "Android Emulator", emu_found or "emulator binary not found; run `bash scripts/setup_android_env.sh`")
+
+        avd_home = Path(os.environ.get("ANDROID_AVD_HOME", os.path.expanduser("~/.android/avd")))
+        avd_ini = avd_home / f"{cfg.driver.android_avd_name}.ini"
+        if avd_ini.exists():
+            add("PASS", "AVD Profile", f"Found {avd_ini}")
+        else:
+            add("FAIL", "AVD Profile", f"{avd_ini} missing; run `bash scripts/setup_android_env.sh`")
+    else:
+        add("PASS", "Android Mode", f"External/USB device mode ({cfg.driver.android_device_name})")
+
+    fails = sum(1 for st, _, _ in results if st == "FAIL")
+    return results, fails
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -103,6 +239,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Interactive 30-second setup wizard")
+    sub.add_parser("doctor", help="Check Python, KVM, ADB, AVD, .env, and notification setup")
 
     p_once = sub.add_parser("scan-once", help="Scan live Reservation Status once and alert if a matching spot is open")
     p_once.add_argument("--date", default=None, help="Check a single YYYY-MM-DD date")
@@ -128,6 +265,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "init":
         return _run_init_wizard(base_dir)
+
+    if args.command == "doctor":
+        checks, fails = run_doctor_checks(args.config, env_file=args.env)
+        print("\n=== KSC Tee-Time Monitor — Doctor Check ===\n")
+        for st, name, detail in checks:
+            print(f"  [{st:4s}] {name:18s} {detail}")
+        print("")
+        if fails:
+            print(f"Result: {fails} issue(s) need attention before running 24/7.")
+            return 1
+        print("Result: All checks passed! Ready to run `ksc-monitor scan-once`.")
+        return 0
 
     cfg = load_config(args.config, env_file=args.env)
     store = StateStore(cfg.resolve_path(cfg.storage.db_path))
@@ -172,8 +321,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         candidates = candidate_play_dates(now.date(), cfg.booking, booked_weeks)
         print(f"Current HKT:      {now.strftime('%Y-%m-%d %H:%M:%S %a')}")
-        print(f"Course / MinSpot: {cfg.booking.course} / {cfg.booking.players}+")
+        print(f"Courses / Spots:  {', '.join(cfg.booking.target_courses)} / {cfg.booking.players}+")
         print(f"Time Window:      {cfg.booking.earliest_time}-{cfg.booking.latest_time} (Priority: {', '.join(cfg.booking.preferred_times)})")
+        print(f"Exclude Dates:    {[d.isoformat() for d in cfg.booking.exclude_dates] or 'None'}")
         print(f"Operating Hours:  {cfg.schedule.operating_hours_start}-{cfg.schedule.operating_hours_end} HKT")
         print(f"Blackouts:        {cfg.schedule.blackout_windows or 'None'}")
         print(f"Candidate Dates:  {[d.isoformat() + ' (' + d.strftime('%a') + ')' for d in candidates] or 'None'}")

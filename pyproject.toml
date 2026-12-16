@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ksc-tee-monitor"
-version = "1.0.0"
+version = "1.1.0"
 description = "Read-only KSC Public Golf Course tee-time availability monitor with instant ntfy / Gmail / WhatsApp alerts"
 readme = "README.md"
 license = {text = "MIT"}

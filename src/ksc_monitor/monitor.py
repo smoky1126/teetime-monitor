@@ -11,7 +11,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .config import AppConfig
+from .config import AppConfig, load_config
 from .models import AlertPayload, HKT, SessionKickedOutError, TeeSlot, iso_week_key, normalize_time_str, time_to_minutes
 from .notifier import Notifier
 from .planner import (
@@ -262,8 +262,9 @@ def parse_reservation_status_xml(
 
 
 def filter_matching_slots(slots: Sequence[TeeSlot], cfg: AppConfig) -> List[TeeSlot]:
-    """Return open slots matching course, minimum spots, weekdays, exclusions, and time window."""
+    """Return open slots matching course(s), minimum spots, weekdays, exclusions, and time window."""
     rules = cfg.booking
+    allowed_courses = {c.strip().lower() for c in rules.target_courses}
     earliest = time_to_minutes(rules.earliest_time)
     latest = time_to_minutes(rules.latest_time)
     primary = time_to_minutes(rules.primary_preferred_time)
@@ -272,7 +273,7 @@ def filter_matching_slots(slots: Sequence[TeeSlot], cfg: AppConfig) -> List[TeeS
 
     matched: List[TeeSlot] = []
     for s in slots:
-        if s.course.strip().lower() != rules.course.strip().lower():
+        if s.course.strip().lower() not in allowed_courses:
             continue
         if s.available_spots < rules.players:
             continue
@@ -292,6 +293,25 @@ def filter_matching_slots(slots: Sequence[TeeSlot], cfg: AppConfig) -> List[TeeS
         )
     )
     return matched
+
+
+def find_scrollview_swipe_coords(xml_text: str) -> Tuple[int, int, int, int]:
+    """Return safe (x1, y1, x2, y2) swipe-up coordinates inside the Reservation Status ScrollView."""
+    try:
+        root = ET.fromstring(xml_text)
+        for node in root.iter("node"):
+            if node.attrib.get("class") == "android.widget.ScrollView":
+                m = _BOUNDS_RE.match(node.attrib.get("bounds", "").strip())
+                if m:
+                    x1, y1, x2, y2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                    cx = (x1 + x2) // 2
+                    start_y = y1 + int((y2 - y1) * 0.80)
+                    end_y = y1 + int((y2 - y1) * 0.22)
+                    if start_y > end_y + 100:
+                        return cx, start_y, cx, end_y
+    except ET.ParseError:
+        pass
+    return 540, 1750, 540, 800
 
 
 class EmulatorManager:
@@ -336,6 +356,11 @@ class AdbClient:
 
     def tap(self, x: int, y: int, wait_s: float = 1.5) -> None:
         self.run("shell", "input", "tap", str(x), str(y))
+        if wait_s > 0:
+            time.sleep(wait_s)
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350, wait_s: float = 1.0) -> None:
+        self.run("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), str(duration_ms))
         if wait_s > 0:
             time.sleep(wait_s)
 
@@ -396,6 +421,77 @@ class ReservationStatusMonitor:
             else None
         )
         self._alerted_in_last_scan: bool = False
+        self._config_mtime: float = self._read_config_mtime()
+        self._last_prune_ts: float = 0.0
+
+    def _read_config_mtime(self) -> float:
+        mtimes = [0.0]
+        for p in (self.cfg.config_path, self.cfg.env_path):
+            if p is not None and p.exists():
+                try:
+                    mtimes.append(p.stat().st_mtime)
+                except OSError:
+                    pass
+        return max(mtimes)
+
+    def _maybe_reload_config(self) -> bool:
+        """Hot-reload config.yaml / .env if edited on disk (no service restart required)."""
+        if self.cfg.config_path is None or not self.cfg.config_path.exists():
+            return False
+        latest_mtime = self._read_config_mtime()
+        if latest_mtime <= self._config_mtime:
+            return False
+        try:
+            new_cfg = load_config(
+                str(self.cfg.config_path),
+                env_file=str(self.cfg.env_path) if self.cfg.env_path else None,
+                override_env=True,
+            )
+            self.cfg = new_cfg
+            self.notifier.cfg = new_cfg.notifications
+            self.adb = AdbClient(new_cfg.driver.android_device_name)
+            self.artifacts_dir = new_cfg.resolve_path(new_cfg.storage.artifacts_dir)
+            self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+            if self._emu_mgr is not None:
+                self._emu_mgr = EmulatorManager(
+                    new_cfg.base_dir, new_cfg.driver.android_avd_name, new_cfg.driver.android_port
+                )
+            self._config_mtime = latest_mtime
+            logger.info(
+                "Auto-reloaded config.yaml | Courses=%s | Window=%s-%s | Exclude=%s",
+                ", ".join(new_cfg.booking.target_courses),
+                new_cfg.booking.earliest_time,
+                new_cfg.booking.latest_time,
+                [d.isoformat() for d in new_cfg.booking.exclude_dates],
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Skipped auto-reload of %s due to error (keeping previous valid config): %s", self.cfg.config_path, exc)
+            self._config_mtime = latest_mtime
+            return False
+
+    def _prune_old_artifacts(self) -> int:
+        """Remove old screenshot/debug artifacts beyond artifact_retention_days."""
+        retention_days = self.cfg.schedule.artifact_retention_days
+        if retention_days <= 0:
+            return 0
+        now_ts = time.time()
+        if now_ts - self._last_prune_ts < 21600:  # check at most every 6 hours
+            return 0
+        self._last_prune_ts = now_ts
+        cutoff = now_ts - (retention_days * 86400)
+        removed = 0
+        for pattern in ("open_*.png", "debug_*.png", "debug_*.xml"):
+            for p in self.artifacts_dir.glob(pattern):
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+        if removed:
+            logger.info("Pruned %d artifact file(s) older than %d days.", removed, retention_days)
+        return removed
 
     def _ensure_logged_in(
         self,
@@ -581,6 +677,54 @@ class ReservationStatusMonitor:
         self.adb.tap(*opts[target_label], wait_s=2.5)
         return self.adb.dump_xml()
 
+    def _scan_date_slots_with_scroll(
+        self,
+        screen_xml: str,
+        play_date: date,
+        course: str,
+    ) -> Tuple[str, List[TeeSlot], List[TeeSlot], Optional[str], str]:
+        """Parse visible tee times and scroll down only if latest_time is below the current viewport."""
+        latest_min = time_to_minutes(self.cfg.booking.latest_time)
+        max_scrolls = max(0, int(self.cfg.driver.max_slot_scrolls))
+        merged: Dict[str, TeeSlot] = {}
+        last_upd = ""
+        shot_path: Optional[str] = None
+        current_xml = screen_xml
+        d_str = play_date.isoformat()
+
+        for step in range(max_scrolls + 1):
+            upd, page_slots = parse_reservation_status_xml(current_xml, play_date, course)
+            if upd and not last_upd:
+                last_upd = upd
+            before_count = len(merged)
+            for s in page_slots:
+                merged[s.tee_time] = s
+
+            # Capture screenshot on the first viewport where a matching open slot is actually visible
+            if shot_path is None:
+                page_matches = filter_matching_slots(page_slots, self.cfg)
+                if page_matches:
+                    stamp = datetime.now(HKT).strftime("%Y%m%d_%H%M%S")
+                    shot_path = self.adb.screenshot(
+                        self.artifacts_dir / f"open_{d_str}_{course}_{stamp}.png"
+                    )
+
+            max_seen = max((s.minutes_from_midnight for s in merged.values()), default=-1)
+            if max_seen >= latest_min:
+                break
+            if step > 0 and len(merged) == before_count:
+                break
+            if step == max_scrolls:
+                break
+
+            x1, y1, x2, y2 = find_scrollview_swipe_coords(current_xml)
+            self.adb.swipe(x1, y1, x2, y2, duration_ms=350, wait_s=0.9)
+            current_xml = self.adb.dump_xml()
+
+        all_slots = sorted(merged.values(), key=lambda s: s.minutes_from_midnight)
+        matching = filter_matching_slots(all_slots, self.cfg)
+        return last_upd, all_slots, matching, shot_path, current_xml
+
     def scan_once(
         self,
         now_hkt: Optional[datetime] = None,
@@ -591,10 +735,11 @@ class ReservationStatusMonitor:
         allow_relogin: bool = True,
         allow_takeover: Optional[bool] = None,
     ) -> List[DateScanReport]:
-        """Run one complete scan of Reservation Status across all eligible upcoming dates."""
+        """Run one complete scan of Reservation Status across all configured courses and eligible dates."""
         now = now_hkt or datetime.now(HKT)
         rules = self.cfg.booking
         takeover_ok = self.cfg.schedule.allow_session_takeover if allow_takeover is None else allow_takeover
+        self._prune_old_artifacts()
 
         if self._emu_mgr is not None:
             self._emu_mgr.start()
@@ -614,7 +759,7 @@ class ReservationStatusMonitor:
                         if wk not in booked_weeks and ld.weekday() in rules.allowed_weekdays:
                             self.store.record_confirmed_booking(
                                 play_date=ld,
-                                course=rules.course,
+                                course=rules.target_courses[0],
                                 tee_time="MANUAL",
                                 players=rules.players,
                                 max_per_week=rules.max_bookings_per_week,
@@ -631,46 +776,44 @@ class ReservationStatusMonitor:
                 return reports
 
             screen_xml = self._open_reservation_status(allow_relogin=allow_relogin, allow_takeover=takeover_ok)
-            screen_xml = self._ensure_course_selected(screen_xml, rules.course)
 
-            for play_date in target_dates:
-                d_str = play_date.isoformat()
-                if f'text="{d_str}"' not in screen_xml:
-                    date_hdr = find_node_center(screen_xml, text="Date")
-                    tap_xy = (date_hdr[0] + 60, date_hdr[1] + 55) if date_hdr else (260, 355)
-                    self.adb.tap(*tap_xy, wait_s=1.2)
-                    menu_xml = self.adb.dump_xml()
-                    opts = parse_dropdown_options(menu_xml)
-                    if d_str not in opts:
-                        logger.info("Date %s not in Reservation Status dropdown yet.", d_str)
-                        self.adb.run("shell", "input", "keyevent", "4")
-                        time.sleep(1.0)
-                        continue
-                    self.adb.tap(*opts[d_str], wait_s=2.5)
-                    screen_xml = self.adb.dump_xml()
+            for course in rules.target_courses:
+                screen_xml = self._ensure_course_selected(screen_xml, course)
 
-                last_upd, all_slots = parse_reservation_status_xml(screen_xml, play_date, rules.course)
-                matching = filter_matching_slots(all_slots, self.cfg)
-                shot_path: Optional[str] = None
+                for play_date in target_dates:
+                    d_str = play_date.isoformat()
+                    if f'text="{d_str}"' not in screen_xml:
+                        date_hdr = find_node_center(screen_xml, text="Date")
+                        tap_xy = (date_hdr[0] + 60, date_hdr[1] + 55) if date_hdr else (260, 355)
+                        self.adb.tap(*tap_xy, wait_s=1.2)
+                        menu_xml = self.adb.dump_xml()
+                        opts = parse_dropdown_options(menu_xml)
+                        if d_str not in opts:
+                            logger.info("Date %s not in Reservation Status dropdown yet.", d_str)
+                            self.adb.run("shell", "input", "keyevent", "4")
+                            time.sleep(1.0)
+                            continue
+                        self.adb.tap(*opts[d_str], wait_s=2.5)
+                        screen_xml = self.adb.dump_xml()
 
-                if matching:
-                    stamp = datetime.now(HKT).strftime("%Y%m%d_%H%M%S")
-                    shot_path = self.adb.screenshot(
-                        self.artifacts_dir / f"open_{d_str}_{rules.course}_{stamp}.png"
+                    last_upd, all_slots, matching, shot_path, screen_xml = self._scan_date_slots_with_scroll(
+                        screen_xml, play_date, course
                     )
-                    if send_alerts and self._alert_open_slots(play_date, matching, last_upd, shot_path):
-                        self._alerted_in_last_scan = True
 
-                reports.append(
-                    DateScanReport(
-                        play_date=play_date,
-                        course=rules.course,
-                        last_update=last_upd,
-                        all_slots=all_slots,
-                        matching_slots=matching,
-                        screenshot_path=shot_path,
+                    if matching and send_alerts:
+                        if self._alert_open_slots(play_date, matching, last_upd, shot_path):
+                            self._alerted_in_last_scan = True
+
+                    reports.append(
+                        DateScanReport(
+                            play_date=play_date,
+                            course=course,
+                            last_update=last_upd,
+                            all_slots=all_slots,
+                            matching_slots=matching,
+                            screenshot_path=shot_path,
+                        )
                     )
-                )
             return reports
         finally:
             if self._emu_mgr is not None:
@@ -696,6 +839,7 @@ class ReservationStatusMonitor:
             return False
 
         best = fresh[0]
+        spot_word = "spot" if best.available_spots == 1 else "spots"
         summary_list = ", ".join(f"{s.tee_time} ({s.available_spots} open)" for s in fresh)
         payload = AlertPayload(
             status="spot_open",
@@ -704,29 +848,33 @@ class ReservationStatusMonitor:
             tee_time=best.tee_time,
             players=self.cfg.booking.players,
             message=(
-                f"OPEN SPOT FOUND: {summary_list} on {play_date.isoformat()} ({play_date.strftime('%A')}) "
-                f"— {best.course} Course. Open JCKSC on your phone -> Golf Booking -> New Booking NOW! ({last_update})"
+                f"{best.course} {play_date.strftime('%a %d %b')}: {summary_list}. "
+                f"Open JCKSC -> New Booking NOW! ({last_update})"
             ),
             screenshot_path=screenshot_path,
         )
         self.store.record_alert(payload)
-        self.notifier.send(f"OPEN SPOT: {best.course} {play_date.strftime('%a %d %b')} {best.tee_time}", payload)
+        headline = f"OPEN: {play_date.strftime('%a %d %b')} - {best.course} {best.tee_time} ({best.available_spots} {spot_word})"
+        self.notifier.send(headline, payload)
         for s in fresh:
             self.store.mark_slot_alerted(f"{play_date.isoformat()}|{s.course}|{s.tee_time}", now_ts)
         return True
 
     def run_forever(self) -> None:
         logger.info(
-            "Starting KSC Tee Monitor | Course=%s | Window=%s-%s | Hours=%s-%s HKT | AllowTakeover=%s",
-            self.cfg.booking.course,
+            "Starting KSC Tee Monitor | Courses=%s | Window=%s-%s | Hours=%s-%s HKT | AllowTakeover=%s",
+            ", ".join(self.cfg.booking.target_courses),
             self.cfg.booking.earliest_time,
             self.cfg.booking.latest_time,
             self.cfg.schedule.operating_hours_start,
             self.cfg.schedule.operating_hours_end,
             self.cfg.schedule.allow_session_takeover,
         )
+        consecutive_failures = 0
+        watchdog_alerted = False
         while True:
             try:
+                self._maybe_reload_config()
                 now = datetime.now(HKT)
                 if not is_within_operating_hours(now, self.cfg.schedule):
                     logger.debug("Outside monitor hours (%s HKT). Sleeping 300s.", now.strftime("%H:%M:%S"))
@@ -739,8 +887,19 @@ class ReservationStatusMonitor:
                     allow_relogin=True,
                     allow_takeover=self.cfg.schedule.allow_session_takeover,
                 )
+                if watchdog_alerted:
+                    self.notifier.send(
+                        "Monitor Recovered",
+                        AlertPayload(
+                            status="watchdog_recovered",
+                            message="KSC Tee-Time Monitor recovered and completed a clean scan.",
+                        ),
+                    )
+                    watchdog_alerted = False
+                consecutive_failures = 0
+
                 total_matches = sum(len(r.matching_slots) for r in reports)
-                logger.info("Scan finished: checked %d date(s), %d matching open slot(s).", len(reports), total_matches)
+                logger.info("Scan finished: checked %d course-date(s), %d matching open slot(s).", len(reports), total_matches)
 
                 if self._alerted_in_last_scan and self.cfg.schedule.post_alert_pause_minutes > 0:
                     pause_s = self.cfg.schedule.post_alert_pause_minutes * 60
@@ -767,5 +926,16 @@ class ReservationStatusMonitor:
                 logger.info("Monitor stopped by user.")
                 break
             except Exception as exc:
-                logger.exception("Monitor scan error: %s", exc)
+                consecutive_failures += 1
+                logger.exception("Monitor scan error (#%d): %s", consecutive_failures, exc)
+                threshold = self.cfg.schedule.failure_alert_threshold
+                if threshold > 0 and consecutive_failures >= threshold and not watchdog_alerted:
+                    self.notifier.send(
+                        f"Monitor Error ({consecutive_failures}x in a row)",
+                        AlertPayload(
+                            status="watchdog_error",
+                            message=f"Last error: {exc}. Run `ksc-monitor doctor` or check logs.",
+                        ),
+                    )
+                    watchdog_alerted = True
                 time.sleep(60)

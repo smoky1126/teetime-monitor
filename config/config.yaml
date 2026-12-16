@@ -2,7 +2,8 @@
 # All dates and times operate in Asia/Hong_Kong (HKT, UTC+8).
 
 booking:
-  course: "South"                         # Target course: South | North | East
+  # Target course(s): list one or more of South, North, East (e.g. ["South", "North"])
+  courses: ["South"]
   players: 1                              # Minimum open spots required (1 = alert on any 1, 2, 3, or 4 open spots)
   # Acceptable tee-time window (HH:MM, 24-hour).
   # Note: KSC South Course runs on 9-minute intervals (07:30, 07:39, 07:48, 07:57...).
@@ -28,6 +29,7 @@ driver:
   # Set true on Linux KVM server to boot ksc_avd on demand and shut it down after each scan.
   # Set false if you use a USB Android phone or keep an Android Studio emulator open manually.
   on_demand_emulator: true
+  max_slot_scrolls: 8                     # Auto-scrolls grid when latest_time is below top viewport (0 scrolls for early morning)
 
 schedule:
   timezone: "Asia/Hong_Kong"
@@ -43,6 +45,8 @@ schedule:
   # Optional HH:MM-HH:MM HKT blackout windows (default skips the 09:20-10:30 morning queue window)
   blackout_windows:
     - "09:20-10:30"
+  failure_alert_threshold: 3              # Send a watchdog warning after 3 consecutive scan errors (0 to disable)
+  artifact_retention_days: 14             # Automatically delete old screenshots/debug files after 14 days
 
 storage:
   db_path: "data/monitor.db"

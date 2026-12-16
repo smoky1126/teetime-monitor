@@ -9,15 +9,19 @@ Instead of manually refreshing the JCKSC app all day hoping for a cancellation, 
 ## Features
 
 - **Read-Only Availability Monitoring:** Checks the official JCKSC app's native **Reservation Status** screen—no website scraping, no CAPTCHA/RoomQ bypassing, and no automated booking.
-- **Instant Push Alerts + Screenshots:**
-  - **`ntfy` (Recommended, Free, 20-second setup):** Urgent iPhone/Android banner notifications + live screenshot.
-  - **Gmail SMTP (Optional):** Email backup with the live green-cell screenshot attached.
+- **Any Tee Time & Multi-Course Support:** Monitor one or multiple courses (`["South", "North"]` or all 3) and **any tee-time window** (morning, midday, or afternoon—automatically scrolls the grid only when needed).
+- **Single Combined Push Alert + Screenshot:**
+  - **`ntfy` (Recommended, Free, 20-second setup):** One crisp lock-screen alert (`OPEN: Thu 17 Dec - South 07:48 (2 spots)`) with the live screenshot embedded right inside the same notification.
+  - **Gmail SMTP (Optional):** Email backup with the live screenshot attached.
   - **WhatsApp (Optional):** Supports CallMeBot, Twilio WhatsApp, or Meta Cloud API.
 - **Phone-Session Safe (`allow_session_takeover: false`):**
   - KSC only allows 1 device logged in at a time.
   - Whenever your phone is logged in, the monitor sees KSC's *"You have logged in with another device... [CANCEL] [OK]"* dialog, **always taps `CANCEL`** (never kicks you off your phone or drops your morning queue!), and re-checks every 5 minutes until you log out.
   - Built-in **`09:20–10:30 HKT`** morning lineup blackout window so it never interrupts your 9:30 AM rush.
-- **Flexible Rules:** Filter by course (`South` / `North` / `East`), tee-time window (e.g. `07:30–07:48` on KSC's 9-minute intervals), minimum open spots (`1`–`4`), days of the week (`Mon–Sun`), and specific `exclude_dates`.
+- **Zero-Friction Maintenance:**
+  - **Auto-reload `config.yaml`:** Edit `exclude_dates`, courses, or time windows and changes apply automatically on the next scan (no restart needed).
+  - **Failure Watchdog:** Alerts you if 3 consecutive scans fail, and sends a *"Monitor Recovered"* notice once healthy again.
+  - **Built-in `doctor` Check & Auto-Cleanup:** Run `ksc-monitor doctor` to diagnose setup issues, and old screenshots auto-prune after 14 days.
 - **Smart Deduplication:** 30-minute per-slot alert cooldown + 10-minute post-alert pause so you can book undisturbed without notification spam.
 
 ---
@@ -51,12 +55,13 @@ sudo apt-get update
 sudo apt-get install -y python3 python3-pip openjdk-17-jdk curl unzip
 ```
 
-### Step 1: Clone & Install Python Dependencies
+### Step 1: Clone & Install CLI (`ksc-monitor`)
 ```bash
 git clone https://github.com/smoky1126/teetime-monitor.git
 cd teetime-monitor
-pip3 install --user PyYAML
+pip3 install --user -e .
 ```
+*(Make sure `~/.local/bin` is on your `PATH`, or run `PYTHONPATH=src python3 -m ksc_monitor ...` directly.)*
 
 ### Step 2: Set Up the Android Emulator (`ksc_avd`)
 ```bash
@@ -78,13 +83,14 @@ bash scripts/open_play_store_gui.sh
    bash scripts/stop_emulator.sh
    ```
 
-### Step 4: Run the 30-Second Setup Wizard
+### Step 4: Run the 30-Second Setup Wizard & Doctor Check
 ```bash
-PYTHONPATH=src python3 -m ksc_monitor init
+ksc-monitor init
+ksc-monitor doctor
 ```
 The wizard prompts you for:
-- Target course (`South` / `North` / `East`) and tee-time window (e.g., `07:30` to `07:48`)
-- Days to monitor (`all` Mon–Sun or `weekdays`)
+- Target course(s) (`South`, `South, North`, or `All`), minimum open spots (`1`–`4`), and any tee-time window (morning or afternoon)
+- Days to monitor (`all`, `weekdays`, or `weekends`)
 - Your private **`ntfy` topic name** (auto-generated or custom)
 - Optional **Gmail App Password** backup and **JCKSC login** (saved strictly to `.env` with `chmod 600`)
 
@@ -94,13 +100,13 @@ The wizard prompts you for:
 3. *(iPhone tip)* Go to **iPhone Settings → Notifications → ntfy** and enable **Allow Notifications**, **Banners (Persistent)**, **Sounds**, and **Time Sensitive Notifications**, then force-close and reopen the `ntfy` app once so iOS registers your push token.
 4. Lock your phone and test delivery:
    ```bash
-   PYTHONPATH=src python3 -m ksc_monitor test-notify
+   ksc-monitor test-notify
    ```
 
 ### Step 6: Test One Live Scan & Enable 24/7 Monitoring
 Run a single live check right now:
 ```bash
-PYTHONPATH=src python3 -m ksc_monitor scan-once
+ksc-monitor scan-once
 ```
 Once that prints your upcoming dates cleanly, install and start the 24/7 background service (auto-starts on reboot, no `sudo` needed):
 ```bash
@@ -137,31 +143,33 @@ You do **not** need a Linux KVM server if you have a spare Android phone or run 
 
 | Key | Description | Default |
 |---|---|---|
-| `booking.course` | `South`, `North`, or `East` | `"South"` |
+| `booking.courses` | List of courses to scan: `["South"]`, `["South", "North"]`, etc. | `["South"]` |
 | `booking.players` | Minimum open spots (`1` alerts on any 1, 2, 3, or 4 open spots) | `1` |
-| `booking.earliest_time` / `latest_time` | Alert window (`HH:MM`, 24-hour). South Course uses 9-min intervals (`07:30`, `07:39`, `07:48`...) | `"07:30"` – `"07:48"` |
+| `booking.earliest_time` / `latest_time` | Alert window (`HH:MM`, 24-hour). Auto-scrolls grid for midday/afternoon windows | `"07:30"` – `"07:48"` |
 | `booking.allowed_weekdays` | `0=Mon` .. `6=Sun` | `[0, 1, 2, 3, 4, 5, 6]` |
 | `booking.exclude_dates` | List of `"YYYY-MM-DD"` dates you cannot play | `[]` |
 | `booking.ignore_existing_bookings` | `true` = keep alerting all week even if you already booked a round; `false` = sync `My Bookings` and skip already-booked weeks | `true` |
 | `schedule.operating_hours_start` / `end` | Active HKT hours (sleeps overnight) | `"09:00"` – `"20:00"` |
 | `schedule.blackout_windows` | HKT `HH:MM-HH:MM` ranges to skip scanning (e.g. morning 9:30 lineup) | `["09:20-10:30"]` |
 | `schedule.allow_session_takeover` | **Keep `false`!** Always taps `CANCEL` if your phone is logged in so it never kicks you out | `false` |
+| `schedule.failure_alert_threshold` | Watchdog push alert after N consecutive scan failures (`0` to disable) | `3` |
+| `schedule.artifact_retention_days` | Auto-delete old screenshots/debug files after N days | `14` |
 
-After editing `config/config.yaml`, restart the service:
-```bash
-systemctl --user restart ksc-monitor.service
-```
+Changes saved to `config/config.yaml` are **auto-reloaded on the next scan**—no restart required!
 
 ---
 
 ## Useful Commands
 
 ```bash
+# Diagnose Python, KVM, ADB, AVD, .env, and alert setup
+ksc-monitor doctor
+
 # View configured targets & recent alerts
-PYTHONPATH=src python3 -m ksc_monitor status
+ksc-monitor status
 
 # Run one live scan immediately (no alerts sent)
-PYTHONPATH=src python3 -m ksc_monitor scan-once --no-alerts
+ksc-monitor scan-once --no-alerts
 
 # Watch live background logs (Linux systemd)
 journalctl --user -u ksc-monitor.service -f

@@ -16,6 +16,27 @@ from .models import AlertPayload
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_header(value: str) -> str:
+    """Ensure HTTP header values are single-line ASCII-safe for urllib/http.client."""
+    cleaned = " ".join(str(value).replace("\u2014", "-").replace("\u2013", "-").splitlines()).strip()
+    return cleaned.encode("ascii", errors="ignore").decode("ascii")
+
+
+def _format_ntfy_compact_message(payload: AlertPayload) -> str:
+    """Single-line lock-screen summary for ntfy Message header."""
+    parts: List[str] = []
+    if payload.play_date:
+        parts.append(f"{payload.play_date.strftime('%a %d %b')} ({payload.play_date.isoformat()})")
+    if payload.course:
+        parts.append(f"{payload.course} Course")
+    if payload.tee_time:
+        parts.append(payload.tee_time)
+    prefix = " | ".join(parts)
+    if payload.message:
+        return _sanitize_header(payload.message)
+    return _sanitize_header(prefix or "KSC Monitor alert")
+
+
 def _format_text(title: str, payload: AlertPayload) -> str:
     lines = [
         f"[{title}]",
@@ -44,7 +65,7 @@ class Notifier:
 
         if self.cfg.ntfy_enabled:
             try:
-                self._send_ntfy(title, body, payload.screenshot_path)
+                self._send_ntfy(title, body, payload)
                 delivered.append("ntfy")
             except Exception as exc:
                 logger.error("ntfy notification failed: %s", exc)
@@ -67,40 +88,60 @@ class Notifier:
             logger.info("Notification (log only): %s | %s", title, payload.message)
         return delivered
 
-    def _send_ntfy(self, title: str, body: str, screenshot_path: Optional[str] = None) -> None:
+    def _send_ntfy(self, title: str, body: str, payload: AlertPayload) -> None:
         if not self.cfg.ntfy_topic:
             raise ValueError("NTFY_TOPIC must be set in .env")
         url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(self.cfg.ntfy_topic, safe='')}"
+
+        status = (payload.status or "").lower()
+        if status == "watchdog_error":
+            priority = "4"
+            tags = "warning,wrench"
+        elif status == "watchdog_recovered":
+            priority = "3"
+            tags = "white_check_mark"
+        else:
+            priority = "5"
+            tags = "golf,rotating_light"
+
+        safe_title = _sanitize_header(title)
+        shot = Path(payload.screenshot_path) if payload.screenshot_path else None
+        if shot is not None and shot.exists() and shot.is_file():
+            # Send ONE combined notification (text + embedded screenshot) instead of two pings.
+            try:
+                img_req = urllib.request.Request(
+                    url,
+                    data=shot.read_bytes(),
+                    headers={
+                        "Title": safe_title,
+                        "Message": _format_ntfy_compact_message(payload),
+                        "Filename": _sanitize_header(shot.name),
+                        "Priority": priority,
+                        "Tags": tags,
+                    },
+                    method="PUT",
+                )
+                with urllib.request.urlopen(img_req, timeout=25) as resp:
+                    if resp.status >= 400:
+                        raise RuntimeError(f"ntfy PUT HTTP {resp.status}")
+                logger.info("Sent combined ntfy push + screenshot to topic %s", self.cfg.ntfy_topic)
+                return
+            except Exception as exc:
+                logger.warning("Combined ntfy image push failed (%s); falling back to text-only push.", exc)
+
         req = urllib.request.Request(
             url,
             data=body.encode("utf-8"),
             headers={
-                "Title": f"KSC Golf: {title}",
-                "Priority": "5",
-                "Tags": "golf,rotating_light",
+                "Title": safe_title,
+                "Priority": priority,
+                "Tags": tags,
             },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=20) as resp:
             if resp.status >= 400:
                 raise RuntimeError(f"ntfy HTTP {resp.status}")
-
-        if screenshot_path:
-            p = Path(screenshot_path)
-            if p.exists() and p.is_file():
-                img_req = urllib.request.Request(
-                    url,
-                    data=p.read_bytes(),
-                    headers={
-                        "Title": f"KSC Screenshot: {title}",
-                        "Filename": p.name,
-                        "Priority": "4",
-                    },
-                    method="PUT",
-                )
-                with urllib.request.urlopen(img_req, timeout=25) as resp:
-                    if resp.status >= 400:
-                        logger.warning("ntfy screenshot upload HTTP %d", resp.status)
         logger.info("Sent ntfy push notification to topic %s", self.cfg.ntfy_topic)
 
     def _send_gmail(self, subject: str, body: str, screenshot_path: Optional[str] = None) -> None:

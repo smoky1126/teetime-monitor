@@ -11,7 +11,7 @@ import yaml
 from .models import normalize_time_str
 
 
-def _load_env_file(path: Path) -> None:
+def _load_env_file(path: Path, *, override: bool = False) -> None:
     """Zero-dependency .env parser."""
     if not path.exists():
         return
@@ -22,13 +22,14 @@ def _load_env_file(path: Path) -> None:
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
+        if key and (override or key not in os.environ):
             os.environ[key] = val
 
 
 @dataclass
 class BookingRules:
     course: str = "South"
+    courses: List[str] = field(default_factory=list)
     players: int = 1
     earliest_time: str = "07:30"
     latest_time: str = "07:48"
@@ -39,6 +40,19 @@ class BookingRules:
     ignore_existing_bookings: bool = True
     advance_days: int = 7
     exclude_dates: List[date] = field(default_factory=list)
+
+    @property
+    def target_courses(self) -> List[str]:
+        raw = self.courses if self.courses else [self.course]
+        seen = set()
+        out: List[str] = []
+        for item in raw:
+            for part in str(item).split(","):
+                name = part.strip()
+                if name and name.lower() not in seen:
+                    seen.add(name.lower())
+                    out.append(name)
+        return out or ["South"]
 
     @property
     def primary_preferred_time(self) -> str:
@@ -52,6 +66,7 @@ class DriverConfig:
     android_device_name: str = "emulator-5560"
     android_app_package: str = "hk.org.kscgolf.booking"
     on_demand_emulator: bool = True
+    max_slot_scrolls: int = 8
 
 
 @dataclass
@@ -66,6 +81,8 @@ class ScheduleConfig:
     operating_hours_start: str = "09:00"
     operating_hours_end: str = "20:00"
     blackout_windows: List[str] = field(default_factory=lambda: ["09:20-10:30"])
+    failure_alert_threshold: int = 3
+    artifact_retention_days: int = 14
 
 
 @dataclass
@@ -111,6 +128,8 @@ class AppConfig:
     storage: StorageConfig
     notifications: NotificationConfig
     credentials: Credentials
+    config_path: Optional[Path] = None
+    env_path: Optional[Path] = None
 
     def resolve_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
@@ -121,22 +140,37 @@ def _parse_exclude_dates(raw_dates: Optional[List[str]]) -> List[date]:
     return [date.fromisoformat(str(item).strip()) for item in (raw_dates or [])]
 
 
-def load_config(config_path: str = "config/config.yaml", env_file: Optional[str] = None) -> AppConfig:
+def load_config(
+    config_path: str = "config/config.yaml",
+    env_file: Optional[str] = None,
+    *,
+    override_env: bool = False,
+) -> AppConfig:
     cfg_path = Path(config_path).resolve()
     base_dir = cfg_path.parent.parent if cfg_path.parent.name == "config" else cfg_path.parent
 
-    if env_file:
-        _load_env_file(Path(env_file))
-    else:
-        _load_env_file(base_dir / ".env")
+    resolved_env = Path(env_file).resolve() if env_file else (base_dir / ".env")
+    _load_env_file(resolved_env, override=override_env)
 
     with cfg_path.open("r", encoding="utf-8") as fh:
         raw: Dict[str, Any] = yaml.safe_load(fh) or {}
 
     b_raw = raw.get("booking", {})
+    raw_courses = b_raw.get("courses")
+    if isinstance(raw_courses, str):
+        parsed_courses = [c.strip() for c in raw_courses.split(",") if c.strip()]
+    elif isinstance(raw_courses, list):
+        parsed_courses = [str(c).strip() for c in raw_courses if str(c).strip()]
+    else:
+        parsed_courses = []
+    single_course = str(b_raw.get("course", parsed_courses[0] if parsed_courses else "South")).strip()
+    if not parsed_courses:
+        parsed_courses = [c.strip() for c in single_course.split(",") if c.strip()] or ["South"]
+
     raw_pref = b_raw.get("preferred_times", ["07:48", "07:39", "07:30"])
     booking = BookingRules(
-        course=str(b_raw.get("course", "South")).strip(),
+        course=parsed_courses[0],
+        courses=parsed_courses,
         players=int(b_raw.get("players", 1)),
         earliest_time=normalize_time_str(str(b_raw.get("earliest_time", "07:30"))),
         latest_time=normalize_time_str(str(b_raw.get("latest_time", "07:48"))),
@@ -157,6 +191,7 @@ def load_config(config_path: str = "config/config.yaml", env_file: Optional[str]
         android_device_name=str(d_raw.get("android_device_name", f"emulator-{port}")).strip(),
         android_app_package=str(d_raw.get("android_app_package", "hk.org.kscgolf.booking")).strip(),
         on_demand_emulator=bool(d_raw.get("on_demand_emulator", True)),
+        max_slot_scrolls=int(d_raw.get("max_slot_scrolls", 8)),
     )
 
     s_raw = raw.get("schedule", {})
@@ -171,6 +206,8 @@ def load_config(config_path: str = "config/config.yaml", env_file: Optional[str]
         operating_hours_start=str(s_raw.get("operating_hours_start", "09:00")),
         operating_hours_end=str(s_raw.get("operating_hours_end", "20:00")),
         blackout_windows=[str(x).strip() for x in (s_raw.get("blackout_windows") or [])],
+        failure_alert_threshold=int(s_raw.get("failure_alert_threshold", 3)),
+        artifact_retention_days=int(s_raw.get("artifact_retention_days", 14)),
     )
 
     st_raw = raw.get("storage", {})
@@ -214,4 +251,6 @@ def load_config(config_path: str = "config/config.yaml", env_file: Optional[str]
         storage=storage,
         notifications=notifications,
         credentials=credentials,
+        config_path=cfg_path,
+        env_path=resolved_env,
     )

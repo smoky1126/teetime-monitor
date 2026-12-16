@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest import mock
 
+import yaml
+
+from ksc_monitor.cli import _parse_courses_input, run_doctor_checks
 from ksc_monitor.config import (
     AppConfig,
     BookingRules,
@@ -16,7 +21,7 @@ from ksc_monitor.config import (
     StorageConfig,
     load_config,
 )
-from ksc_monitor.models import AlertPayload, HKT, SessionKickedOutError, iso_week_key
+from ksc_monitor.models import AlertPayload, HKT, SessionKickedOutError, TeeSlot, iso_week_key
 from ksc_monitor.monitor import (
     ReservationStatusMonitor,
     escape_adb_input_text,
@@ -24,12 +29,13 @@ from ksc_monitor.monitor import (
     find_google_save_password_dismiss,
     find_login_form_controls,
     find_node_center,
+    find_scrollview_swipe_coords,
     find_session_popup_ok,
     find_takeover_dialog_buttons,
     parse_dropdown_options,
     parse_reservation_status_xml,
 )
-from ksc_monitor.notifier import Notifier
+from ksc_monitor.notifier import Notifier, _sanitize_header
 from ksc_monitor.planner import candidate_play_dates, is_in_hot_cancellation_window, is_within_operating_hours
 from ksc_monitor.store import StateStore
 
@@ -176,6 +182,176 @@ class TestKscMonitor(unittest.TestCase):
             </hierarchy>"""
             with self.assertRaises(SessionKickedOutError):
                 mon._ensure_logged_in(login_xml, allow_relogin=False)
+
+    def test_multi_course_config_and_filtering(self) -> None:
+        self.assertEqual(_parse_courses_input("All"), ["South", "North", "East"])
+        self.assertEqual(_parse_courses_input("south, north"), ["South", "North"])
+        rules = BookingRules(courses=["South", "North"], players=1, earliest_time="07:30", latest_time="08:00")
+        self.assertEqual(rules.target_courses, ["South", "North"])
+        cfg = AppConfig(
+            base_dir=Path("/tmp"),
+            booking=rules,
+            driver=DriverConfig(),
+            schedule=ScheduleConfig(),
+            storage=StorageConfig(),
+            notifications=NotificationConfig(),
+            credentials=Credentials(),
+        )
+        d = date(2026, 12, 18)
+        slots = [
+            TeeSlot(d, "South", "07:48", 1),
+            TeeSlot(d, "North", "07:39", 2),
+            TeeSlot(d, "East", "07:48", 4),
+        ]
+        matched = filter_matching_slots(slots, cfg)
+        self.assertEqual([(s.course, s.tee_time) for s in matched], [("South", "07:48"), ("North", "07:39")])
+
+    def test_scroll_scanning_skips_scroll_for_morning_and_scrolls_for_afternoon(self) -> None:
+        afternoon_xml = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+        <hierarchy rotation="0">
+          <node class="android.widget.ScrollView" bounds="[0,581][1080,2193]">
+            <node class="android.view.ViewGroup" bounds="[26,581][1054,2193]">
+              <node class="android.widget.TextView" text="13:30" bounds="[101,651][207,708]" />
+              <node class="android.view.ViewGroup" bounds="[283,647][476,713]"><node class="android.widget.TextView" text="X" bounds="[366,651][393,708]" /></node>
+              <node class="android.view.ViewGroup" bounds="[476,647][668,713]" />
+              <node class="android.view.ViewGroup" bounds="[668,647][861,713]" />
+              <node class="android.view.ViewGroup" bounds="[861,647][1054,713]" />
+            </node>
+          </node>
+        </hierarchy>"""
+
+        self.assertEqual(find_scrollview_swipe_coords(SAMPLE_GRID_XML), (540, 1870, 540, 935))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Morning window: 07:30-07:48 already visible on page 1 -> 0 swipes!
+            cfg_am = AppConfig(
+                base_dir=Path(tmp),
+                booking=BookingRules(courses=["South"], earliest_time="07:30", latest_time="07:48"),
+                driver=DriverConfig(on_demand_emulator=False, max_slot_scrolls=5),
+                schedule=ScheduleConfig(),
+                storage=StorageConfig(db_path=str(Path(tmp) / "m.db"), artifacts_dir=str(Path(tmp) / "art")),
+                notifications=NotificationConfig(),
+                credentials=Credentials(),
+            )
+            mon_am = ReservationStatusMonitor(cfg_am, StateStore(Path(cfg_am.storage.db_path)), Notifier(cfg_am.notifications), manage_emulator=False)
+            swipes_am = []
+            mon_am.adb.swipe = lambda *a, **kw: swipes_am.append(a)  # type: ignore
+            mon_am.adb.screenshot = lambda dest: str(dest)  # type: ignore
+            _, _, matches_am, _, _ = mon_am._scan_date_slots_with_scroll(SAMPLE_GRID_XML, date(2026, 12, 18), "South")
+            self.assertEqual(len(swipes_am), 0)
+            self.assertEqual([s.tee_time for s in matches_am], ["07:48", "07:39"])
+
+            # 2) Afternoon window: 13:00-13:30 requires scrolling -> swipes once and stops immediately upon reaching 13:30!
+            cfg_pm = AppConfig(
+                base_dir=Path(tmp),
+                booking=BookingRules(courses=["South"], earliest_time="13:00", latest_time="13:30", preferred_times=["13:30"]),
+                driver=DriverConfig(on_demand_emulator=False, max_slot_scrolls=5),
+                schedule=ScheduleConfig(),
+                storage=StorageConfig(db_path=str(Path(tmp) / "m2.db"), artifacts_dir=str(Path(tmp) / "art2")),
+                notifications=NotificationConfig(),
+                credentials=Credentials(),
+            )
+            mon_pm = ReservationStatusMonitor(cfg_pm, StateStore(Path(cfg_pm.storage.db_path)), Notifier(cfg_pm.notifications), manage_emulator=False)
+            swipes_pm = []
+            mon_pm.adb.swipe = lambda *a, **kw: swipes_pm.append(a)  # type: ignore
+            mon_pm.adb.dump_xml = lambda: afternoon_xml  # type: ignore
+            mon_pm.adb.screenshot = lambda dest: str(dest)  # type: ignore
+            _, all_pm, matches_pm, shot_pm, _ = mon_pm._scan_date_slots_with_scroll(SAMPLE_GRID_XML, date(2026, 12, 18), "South")
+            self.assertEqual(len(swipes_pm), 1)
+            self.assertEqual([s.tee_time for s in matches_pm], ["13:30"])
+            self.assertEqual(matches_pm[0].available_spots, 3)
+            self.assertIsNotNone(shot_pm)
+            self.assertGreaterEqual(len(all_pm), 5)
+
+    def test_single_combined_ntfy_alert_headers_and_payload(self) -> None:
+        self.assertEqual(_sanitize_header("OPEN: Thu — South\n07:48"), "OPEN: Thu - South 07:48")
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = Path(tmp) / "open_2026-12-18_South.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            notifier = Notifier(NotificationConfig(ntfy_enabled=True, ntfy_topic="test-topic-123"))
+            captured_reqs = []
+
+            class DummyResp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def fake_urlopen(req, timeout=20):
+                captured_reqs.append(req)
+                return DummyResp()
+
+            payload = AlertPayload(
+                status="spot_open",
+                play_date=date(2026, 12, 18),
+                course="South",
+                tee_time="07:48",
+                players=1,
+                message="South Fri 18 Dec: 07:48 (2 open). Open JCKSC NOW!",
+                screenshot_path=str(shot),
+            )
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                channels = notifier.send("OPEN: Fri 18 Dec - South 07:48 (2 spots)", payload)
+
+            self.assertEqual(channels, ["ntfy"])
+            # Single combined request (no double-ping!)
+            self.assertEqual(len(captured_reqs), 1)
+            req = captured_reqs[0]
+            self.assertEqual(req.get_method(), "PUT")
+            self.assertEqual(req.data, b"\x89PNG\r\n\x1a\nFAKEPNG")
+            self.assertEqual(req.get_header("Filename"), "open_2026-12-18_South.png")
+            self.assertEqual(req.get_header("Priority"), "5")
+            self.assertIn("07:48", req.get_header("Message"))
+
+    def test_auto_reload_config_and_artifact_pruning_and_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            cfg_file = root / "config" / "config.yaml"
+            env_file = root / ".env"
+            env_file.write_text("NTFY_TOPIC=my-test-topic\nKSC_USERNAME=u\nKSC_PASSWORD=p\n", encoding="utf-8")
+            env_file.chmod(0o600)
+            cfg_data = {
+                "booking": {"courses": ["South"], "earliest_time": "07:30", "latest_time": "07:48", "exclude_dates": []},
+                "driver": {"on_demand_emulator": False, "android_device_name": "TEST123"},
+                "schedule": {"artifact_retention_days": 7},
+                "storage": {"db_path": "data/m.db", "artifacts_dir": "data/art"},
+                "notifications": {"ntfy_enabled": True, "gmail_enabled": False},
+            }
+            cfg_file.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+
+            cfg = load_config(str(cfg_file), env_file=str(env_file), override_env=True)
+            mon = ReservationStatusMonitor(cfg, StateStore(cfg.resolve_path(cfg.storage.db_path)), Notifier(cfg.notifications), manage_emulator=False)
+            self.assertFalse(mon._maybe_reload_config())
+
+            # Modify config.yaml on disk and bump mtime -> auto-reloads cleanly
+            cfg_data["booking"]["courses"] = ["South", "North"]
+            cfg_data["booking"]["exclude_dates"] = ["2026-12-25"]
+            cfg_file.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+            future_t = time.time() + 5
+            os.utime(cfg_file, (future_t, future_t))
+            self.assertTrue(mon._maybe_reload_config())
+            self.assertEqual(mon.cfg.booking.target_courses, ["South", "North"])
+            self.assertEqual(mon.cfg.booking.exclude_dates, [date(2026, 12, 25)])
+
+            # Artifact pruning deletes old PNGs and keeps recent ones
+            old_png = mon.artifacts_dir / "open_2026-12-01_South_100000.png"
+            new_png = mon.artifacts_dir / "open_2026-12-16_South_100000.png"
+            old_png.write_bytes(b"old")
+            new_png.write_bytes(b"new")
+            old_ts = time.time() - (10 * 86400)
+            os.utime(old_png, (old_ts, old_ts))
+            removed = mon._prune_old_artifacts()
+            self.assertEqual(removed, 1)
+            self.assertFalse(old_png.exists())
+            self.assertTrue(new_png.exists())
+
+            # Doctor runs cleanly on USB mode config
+            checks, _ = run_doctor_checks(str(cfg_file), env_file=str(env_file))
+            names = [name for _, name, _ in checks]
+            self.assertIn("Python", names)
+            self.assertIn("Config", names)
+            self.assertIn("Phone Safety", names)
+            self.assertIn("ntfy Alerts", names)
 
 
 if __name__ == "__main__":
