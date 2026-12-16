@@ -1,0 +1,771 @@
+from __future__ import annotations
+
+import logging
+import os
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from .config import AppConfig
+from .models import AlertPayload, HKT, SessionKickedOutError, TeeSlot, iso_week_key, normalize_time_str, time_to_minutes
+from .notifier import Notifier
+from .planner import (
+    candidate_play_dates,
+    is_in_hot_cancellation_window,
+    is_within_operating_hours,
+)
+from .store import StateStore
+
+logger = logging.getLogger(__name__)
+
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+_TIME_RE = re.compile(r"^\d{2}:\d{2}$")
+_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+
+
+@dataclass(frozen=True)
+class DateScanReport:
+    play_date: date
+    course: str
+    last_update: str
+    all_slots: List[TeeSlot]
+    matching_slots: List[TeeSlot]
+    screenshot_path: Optional[str] = None
+
+
+def parse_bounds_center(bounds: str) -> Optional[Tuple[int, int]]:
+    m = _BOUNDS_RE.match(bounds.strip())
+    if not m:
+        return None
+    x1, y1, x2, y2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def find_node_center(
+    xml_text: str,
+    *,
+    text: Optional[str] = None,
+    text_contains: Optional[str] = None,
+    desc: Optional[str] = None,
+    resource_id: Optional[str] = None,
+) -> Optional[Tuple[int, int]]:
+    """Locate the first matching Android UI node and return its (x, y) center."""
+    root = ET.fromstring(xml_text)
+    for node in root.iter("node"):
+        ntext = node.attrib.get("text", "")
+        ndesc = node.attrib.get("content-desc", "")
+        nres = node.attrib.get("resource-id", "")
+        if text is not None and ntext != text:
+            continue
+        if text_contains is not None and text_contains not in ntext:
+            continue
+        if desc is not None and ndesc != desc:
+            continue
+        if resource_id is not None and nres != resource_id:
+            continue
+        center = parse_bounds_center(node.attrib.get("bounds", ""))
+        if center is not None:
+            return center
+    return None
+
+
+def parse_dropdown_options(xml_text: str) -> Dict[str, Tuple[int, int]]:
+    """Parse Android spinner/dialog options (android:id/text1) into {label: (x, y)}."""
+    root = ET.fromstring(xml_text)
+    options: Dict[str, Tuple[int, int]] = {}
+    for node in root.iter("node"):
+        if node.attrib.get("resource-id") == "android:id/text1":
+            label = node.attrib.get("text", "").strip()
+            center = parse_bounds_center(node.attrib.get("bounds", ""))
+            if label and center:
+                options[label] = center
+    return options
+
+
+def find_login_form_controls(
+    xml_text: str,
+) -> Optional[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]]:
+    """Detect a login form (at least 2 EditText fields + Login/Sign In button)."""
+    if "Golf Booking" in xml_text and 'content-desc="accountTab"' in xml_text:
+        return None
+    root = ET.fromstring(xml_text)
+    edits: List[Tuple[int, int]] = []
+    submit: Optional[Tuple[int, int]] = None
+    for node in root.iter("node"):
+        cls = node.attrib.get("class", "")
+        txt = (node.attrib.get("text") or "").strip().lower()
+        center = parse_bounds_center(node.attrib.get("bounds", ""))
+        if center is None:
+            continue
+        if cls == "android.widget.EditText":
+            edits.append(center)
+        elif txt in {"login", "log in", "sign in"} and submit is None:
+            submit = center
+    if len(edits) >= 2 and submit is not None:
+        return edits[0], edits[1], submit
+    return None
+
+
+def get_edittext_texts(xml_text: str) -> List[str]:
+    root = ET.fromstring(xml_text)
+    return [
+        (node.attrib.get("text") or "")
+        for node in root.iter("node")
+        if node.attrib.get("class") == "android.widget.EditText"
+    ]
+
+
+def find_google_save_password_dismiss(xml_text: str) -> Optional[Tuple[int, int]]:
+    """Detect Android's 'Save password to Google Password Manager?' sheet and return 'Never'/'Not now'."""
+    lower = xml_text.lower()
+    if "google password manager" not in lower and "save password" not in lower:
+        return None
+    root = ET.fromstring(xml_text)
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or "").strip().lower()
+        if txt in {"never", "not now", "no thanks", "dismiss"}:
+            center = parse_bounds_center(node.attrib.get("bounds", ""))
+            if center is not None:
+                return center
+    return None
+
+
+def find_takeover_dialog_buttons(
+    xml_text: str,
+) -> Optional[Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]]:
+    """Detect KSC's 2-button takeover prompt:
+    'You have logged in with another device... Do you want to log in? [CANCEL] [OK]'.
+
+    Requires a CANCEL button so it does NOT match the passive 1-button 'You are logged out... [OK]' notice.
+    """
+    lower = xml_text.lower()
+    is_takeover_text = (
+        "do you want to log in" in lower
+        or "lose the queue position" in lower
+        or "session of the other device" in lower
+    )
+    if not is_takeover_text and "another device" not in lower:
+        return None
+    root = ET.fromstring(xml_text)
+    cancel_xy: Optional[Tuple[int, int]] = None
+    ok_xy: Optional[Tuple[int, int]] = None
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or "").strip().lower()
+        center = parse_bounds_center(node.attrib.get("bounds", ""))
+        if center is None:
+            continue
+        if txt == "cancel" and cancel_xy is None:
+            cancel_xy = center
+        elif txt in {"ok", "confirm", "yes"} and ok_xy is None:
+            ok_xy = center
+    if cancel_xy is not None:
+        return (cancel_xy, ok_xy)
+    return None
+
+
+def find_session_popup_ok(xml_text: str) -> Optional[Tuple[int, int]]:
+    """Detect non-takeover info popups (e.g. passive logged-out notice) and return OK button."""
+    if find_takeover_dialog_buttons(xml_text) is not None:
+        return None
+    lower = xml_text.lower()
+    markers = (
+        "session expired",
+        "logged out",
+        "login again",
+        "sign in again",
+        "unable to log in",
+        "please enter both",
+    )
+    if not any(m in lower for m in markers):
+        return None
+    root = ET.fromstring(xml_text)
+    for node in root.iter("node"):
+        txt = (node.attrib.get("text") or "").strip().lower()
+        if txt in {"ok", "confirm", "yes", "close"}:
+            center = parse_bounds_center(node.attrib.get("bounds", ""))
+            if center is not None:
+                return center
+    return None
+
+
+def escape_adb_input_text(value: str) -> str:
+    """Escape text safely for `adb shell input text`."""
+    out: List[str] = []
+    for ch in value:
+        if ch == " ":
+            out.append("%s")
+        elif ch in "\\\"'`$&|;<>()[]{}*?~!#":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def parse_reservation_status_xml(
+    xml_text: str,
+    play_date: date,
+    course: str,
+) -> Tuple[str, List[TeeSlot]]:
+    """Parse JCKSC's native 'Reservation Status' XML screen into (last_update_text, slots)."""
+    root = ET.fromstring(xml_text)
+    last_update = ""
+    for node in root.iter("node"):
+        txt = node.attrib.get("text", "")
+        if txt.startswith("Last update:"):
+            last_update = txt
+            break
+
+    slots: List[TeeSlot] = []
+    for sv in root.iter("node"):
+        if sv.attrib.get("class") != "android.widget.ScrollView":
+            continue
+        children = list(sv)
+        if not children:
+            continue
+        grid = children[0]
+        items = list(grid)
+        idx = 0
+        while idx < len(items):
+            txt = items[idx].attrib.get("text", "").strip()
+            if _TIME_RE.match(txt) and idx + 4 < len(items):
+                cells = items[idx + 1 : idx + 5]
+                open_count = 0
+                for cell in cells:
+                    cell_texts = [
+                        n.attrib.get("text", "").strip().upper()
+                        for n in cell.iter("node")
+                        if n.attrib.get("text", "").strip()
+                    ]
+                    if "X" not in cell_texts:
+                        open_count += 1
+                slots.append(
+                    TeeSlot(
+                        play_date=play_date,
+                        course=course,
+                        tee_time=normalize_time_str(txt),
+                        available_spots=open_count,
+                        raw_identifier=txt,
+                    )
+                )
+                idx += 5
+            else:
+                idx += 1
+        if slots:
+            break
+
+    return last_update, slots
+
+
+def filter_matching_slots(slots: Sequence[TeeSlot], cfg: AppConfig) -> List[TeeSlot]:
+    """Return open slots matching course, minimum spots, weekdays, exclusions, and time window."""
+    rules = cfg.booking
+    earliest = time_to_minutes(rules.earliest_time)
+    latest = time_to_minutes(rules.latest_time)
+    primary = time_to_minutes(rules.primary_preferred_time)
+    pref_rank = {normalize_time_str(t): idx for idx, t in enumerate(rules.preferred_times)}
+    excluded = set(rules.exclude_dates)
+
+    matched: List[TeeSlot] = []
+    for s in slots:
+        if s.course.strip().lower() != rules.course.strip().lower():
+            continue
+        if s.available_spots < rules.players:
+            continue
+        if s.play_date.weekday() not in rules.allowed_weekdays:
+            continue
+        if s.play_date in excluded:
+            continue
+        if not (earliest <= s.minutes_from_midnight <= latest):
+            continue
+        matched.append(s)
+
+    matched.sort(
+        key=lambda s: (
+            pref_rank.get(s.tee_time, 999),
+            abs(s.minutes_from_midnight - primary),
+            -s.minutes_from_midnight,
+        )
+    )
+    return matched
+
+
+class EmulatorManager:
+    """Manages on-demand start/stop of the dedicated Linux KVM Android emulator."""
+
+    def __init__(self, project_dir: Path, avd_name: str = "ksc_avd", port: int = 5560) -> None:
+        self.project_dir = Path(project_dir)
+        self.avd_name = avd_name
+        self.port = port
+
+    def start(self) -> None:
+        script = self.project_dir / "scripts" / "start_emulator.sh"
+        env = dict(os.environ)
+        env["AVD_NAME"] = self.avd_name
+        env["EMU_PORT"] = str(self.port)
+        logger.info("Booting on-demand emulator %s on port %d...", self.avd_name, self.port)
+        subprocess.run(["bash", str(script)], env=env, check=True)
+
+    def stop(self) -> None:
+        script = self.project_dir / "scripts" / "stop_emulator.sh"
+        env = dict(os.environ)
+        env["EMU_PORT"] = str(self.port)
+        logger.info("Stopping on-demand emulator on port %d...", self.port)
+        subprocess.run(["bash", str(script)], env=env, check=False)
+
+
+class AdbClient:
+    """Thin ADB wrapper targeting a single Android emulator or USB phone serial."""
+
+    def __init__(self, serial: str) -> None:
+        self.serial = serial
+        sdk_adb = os.path.join(
+            os.environ.get("ANDROID_HOME", os.path.expanduser("~/Android/Sdk")),
+            "platform-tools",
+            "adb",
+        )
+        self.adb = sdk_adb if os.path.exists(sdk_adb) else "adb"
+
+    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        cmd = [self.adb, "-s", self.serial, *args]
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+
+    def tap(self, x: int, y: int, wait_s: float = 1.5) -> None:
+        self.run("shell", "input", "tap", str(x), str(y))
+        if wait_s > 0:
+            time.sleep(wait_s)
+
+    def dump_xml(self) -> str:
+        self.run("shell", "uiautomator", "dump", "/sdcard/ksc_mon.xml")
+        res = self.run("exec-out", "cat", "/sdcard/ksc_mon.xml")
+        return res.stdout.decode("utf-8", errors="replace")
+
+    def screenshot(self, dest: Path) -> str:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        res = self.run("exec-out", "screencap", "-p")
+        dest.write_bytes(res.stdout)
+        return str(dest)
+
+    def wake_and_unlock(self) -> None:
+        self.run("shell", "input", "keyevent", "224", check=False)
+        self.run("shell", "wm", "dismiss-keyguard", check=False)
+
+    def launch_app(self, package: str) -> None:
+        self.wake_and_unlock()
+        self.run("shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1", check=False)
+        time.sleep(3.0)
+
+    def clear_and_type(self, x: int, y: int, text: str, existing_len: int = 0) -> None:
+        self.tap(x, y, wait_s=0.6)
+        if existing_len > 0:
+            self.run("shell", "input", "keyevent", "123", check=False)
+            remaining = min(existing_len + 8, 120)
+            while remaining > 0:
+                chunk = min(remaining, 15)
+                self.run("shell", "input", "keyevent", *(["67"] * chunk), check=False)
+                remaining -= chunk
+                time.sleep(0.2)
+        self.run("shell", "input", "text", escape_adb_input_text(text))
+        time.sleep(0.4)
+
+
+class ReservationStatusMonitor:
+    """Monitors JCKSC's read-only 'Reservation Status' screen and dispatches instant alerts."""
+
+    def __init__(
+        self,
+        cfg: AppConfig,
+        store: StateStore,
+        notifier: Notifier,
+        manage_emulator: Optional[bool] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.notifier = notifier
+        self.adb = AdbClient(cfg.driver.android_device_name)
+        self.artifacts_dir = cfg.resolve_path(cfg.storage.artifacts_dir)
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        use_on_demand = cfg.driver.on_demand_emulator if manage_emulator is None else manage_emulator
+        self._emu_mgr: Optional[EmulatorManager] = (
+            EmulatorManager(cfg.base_dir, cfg.driver.android_avd_name, cfg.driver.android_port)
+            if use_on_demand
+            else None
+        )
+        self._alerted_in_last_scan: bool = False
+
+    def _ensure_logged_in(
+        self,
+        xml: str,
+        allow_relogin: bool = True,
+        allow_takeover: bool = False,
+    ) -> str:
+        """Wait past splash screen; NEVER kick an active phone session unless allow_takeover=True."""
+        for _ in range(10):
+            if (
+                "Golf Booking" in xml
+                or "Reservation Status" in xml
+                or find_google_save_password_dismiss(xml) is not None
+                or find_takeover_dialog_buttons(xml) is not None
+                or find_session_popup_ok(xml) is not None
+                or find_login_form_controls(xml) is not None
+            ):
+                break
+            time.sleep(2.0)
+            xml = self.adb.dump_xml()
+
+        gpm_xy = find_google_save_password_dismiss(xml)
+        if gpm_xy is not None:
+            logger.info("Dismissing Google Password Manager prompt...")
+            self.adb.tap(*gpm_xy, wait_s=1.5)
+            xml = self.adb.dump_xml()
+
+        # Dismiss any stale 2-button takeover dialog before testing fresh login status
+        takeover_btns = find_takeover_dialog_buttons(xml)
+        if takeover_btns is not None:
+            cancel_xy, _ = takeover_btns
+            if cancel_xy is not None:
+                logger.info("Dismissing stale takeover dialog (tapping CANCEL) before fresh check...")
+                self.adb.tap(*cancel_xy, wait_s=1.5)
+                xml = self.adb.dump_xml()
+
+        ok_xy = find_session_popup_ok(xml)
+        controls = find_login_form_controls(xml)
+        if (ok_xy is not None or controls is not None) and not allow_relogin:
+            raise SessionKickedOutError("JCKSC session logged out; pausing to avoid disturbing your phone.")
+
+        if ok_xy is not None:
+            logger.info("Dismissing session info popup...")
+            self.adb.tap(*ok_xy, wait_s=2.0)
+            xml = self.adb.dump_xml()
+            controls = find_login_form_controls(xml)
+
+        if controls is not None:
+            user = self.cfg.credentials.username
+            pwd = self.cfg.credentials.password
+            if not user or not pwd:
+                raise RuntimeError("JCKSC logged out, and KSC_USERNAME/KSC_PASSWORD are not set in .env.")
+            user_xy, pass_xy, submit_xy = controls
+            edit_texts = get_edittext_texts(xml)
+            user_existing_txt = edit_texts[0] if len(edit_texts) >= 1 else ""
+            logger.info("Attempting non-intrusive login from .env (allow_takeover=%s)...", allow_takeover)
+            if user_existing_txt != user:
+                self.adb.clear_and_type(*user_xy, user, existing_len=len(user_existing_txt))
+            mid_xml = self.adb.dump_xml()
+            mid_controls = find_login_form_controls(mid_xml)
+            mid_texts = get_edittext_texts(mid_xml)
+            if mid_controls is not None:
+                pass_xy = mid_controls[1]
+            pass_existing = len(mid_texts[1]) if len(mid_texts) >= 2 else 0
+            self.adb.clear_and_type(*pass_xy, pwd, existing_len=pass_existing)
+            self.adb.run("shell", "input", "keyevent", "111", check=False)
+            time.sleep(0.6)
+            post_type_xml = self.adb.dump_xml()
+            refreshed = find_login_form_controls(post_type_xml)
+            if refreshed is not None:
+                submit_xy = refreshed[2]
+            self.adb.tap(*submit_xy, wait_s=4.0)
+            for _ in range(8):
+                xml = self.adb.dump_xml()
+                takeover_btns = find_takeover_dialog_buttons(xml)
+                if takeover_btns is not None:
+                    cancel_xy, ok_xy = takeover_btns
+                    if not allow_takeover:
+                        logger.info("Phone is currently logged in -> tapping CANCEL (never kicking your phone).")
+                        if cancel_xy is not None:
+                            self.adb.tap(*cancel_xy, wait_s=1.0)
+                        raise SessionKickedOutError(
+                            "Your phone is currently logged into JCKSC. Tapped CANCEL so your session/queue is untouched."
+                        )
+                    logger.info("Explicit takeover requested -> tapping OK...")
+                    if ok_xy is not None:
+                        self.adb.tap(*ok_xy, wait_s=3.0)
+                    continue
+                gpm_xy = find_google_save_password_dismiss(xml)
+                if gpm_xy is not None:
+                    logger.info("Dismissing Google Password Manager prompt after login...")
+                    self.adb.tap(*gpm_xy, wait_s=1.5)
+                    continue
+                if "Golf Booking" in xml or 'content-desc="homeTab"' in xml:
+                    logger.info("Login succeeded cleanly.")
+                    return xml
+                time.sleep(1.5)
+            shot = self.adb.screenshot(self.artifacts_dir / "debug_relogin_failed.png")
+            (self.artifacts_dir / "debug_relogin_failed.xml").write_text(xml, encoding="utf-8")
+            raise RuntimeError(f"Login did not reach JCKSC Home screen. (debug: {shot})")
+        return xml
+
+    def _navigate_to_golf_booking(self, allow_relogin: bool = True, allow_takeover: bool = False) -> str:
+        self.adb.wake_and_unlock()
+        xml = self.adb.dump_xml()
+        if 'resource-id="android:id/text1"' in xml:
+            self.adb.run("shell", "input", "keyevent", "4")
+            time.sleep(1.0)
+            xml = self.adb.dump_xml()
+
+        if self.cfg.driver.android_app_package not in xml:
+            self.adb.launch_app(self.cfg.driver.android_app_package)
+            xml = self.adb.dump_xml()
+
+        xml = self._ensure_logged_in(xml, allow_relogin=allow_relogin, allow_takeover=allow_takeover)
+
+        if "My Bookings" in xml and "Reservation Status" in xml:
+            return xml
+
+        home_tab = find_node_center(xml, desc="homeTab")
+        if home_tab and "Golf Lesson" not in xml:
+            self.adb.tap(*home_tab, wait_s=1.5)
+            xml = self.adb.dump_xml()
+
+        if "My Bookings" in xml and "Reservation Status" in xml:
+            return xml
+
+        golf_btn = find_node_center(xml, text="Golf Booking")
+        if golf_btn is None:
+            shot = self.adb.screenshot(self.artifacts_dir / "debug_missing_golf_booking.png")
+            (self.artifacts_dir / "debug_missing_golf_booking.xml").write_text(xml, encoding="utf-8")
+            raise RuntimeError(
+                f"Could not locate 'Golf Booking' on JCKSC Home screen. Is the app logged in? (debug: {shot})"
+            )
+        self.adb.tap(*golf_btn, wait_s=2.0)
+        return self.adb.dump_xml()
+
+    def _sync_my_bookings(self, golf_booking_xml: str) -> Set[date]:
+        mb_btn = find_node_center(golf_booking_xml, text="My Bookings")
+        if mb_btn is None:
+            return set()
+        self.adb.tap(*mb_btn, wait_s=2.5)
+        mb_xml = self.adb.dump_xml()
+        booked_dates: Set[date] = set()
+        if "don't have any bookings" not in mb_xml.lower():
+            for d_str in _DATE_RE.findall(mb_xml):
+                try:
+                    booked_dates.add(date.fromisoformat(d_str))
+                except ValueError:
+                    pass
+        back_btn = find_node_center(mb_xml, text="\uf114")
+        if back_btn:
+            self.adb.tap(*back_btn, wait_s=1.5)
+        else:
+            self.adb.run("shell", "input", "keyevent", "4")
+            time.sleep(1.5)
+        return booked_dates
+
+    def _open_reservation_status(self, allow_relogin: bool = True, allow_takeover: bool = False) -> str:
+        xml = self.adb.dump_xml()
+        if "Reservation Status" in xml and "Tee Time" in xml:
+            return xml
+        if "My Bookings" not in xml or "Reservation Status" not in xml:
+            xml = self._navigate_to_golf_booking(allow_relogin=allow_relogin, allow_takeover=allow_takeover)
+        rs_btn = find_node_center(xml, text="Reservation Status")
+        if rs_btn is None:
+            raise RuntimeError("Could not locate 'Reservation Status' on Golf Booking screen.")
+        self.adb.tap(*rs_btn, wait_s=3.5)
+        return self.adb.dump_xml()
+
+    def _ensure_course_selected(self, screen_xml: str, course: str) -> str:
+        target_label = f"{course} Course" if not course.lower().endswith("course") else course
+        if f'text="{target_label}"' in screen_xml:
+            return screen_xml
+
+        course_hdr = find_node_center(screen_xml, text="Course")
+        tap_xy = (course_hdr[0], course_hdr[1] + 55) if course_hdr else (780, 355)
+        self.adb.tap(*tap_xy, wait_s=1.2)
+        menu_xml = self.adb.dump_xml()
+        opts = parse_dropdown_options(menu_xml)
+        if target_label not in opts:
+            raise RuntimeError(f"Course option {target_label!r} not found in dropdown: {list(opts.keys())}")
+        self.adb.tap(*opts[target_label], wait_s=2.5)
+        return self.adb.dump_xml()
+
+    def scan_once(
+        self,
+        now_hkt: Optional[datetime] = None,
+        sync_my_bookings: bool = True,
+        send_alerts: bool = True,
+        include_today: bool = False,
+        explicit_dates: Optional[List[date]] = None,
+        allow_relogin: bool = True,
+        allow_takeover: Optional[bool] = None,
+    ) -> List[DateScanReport]:
+        """Run one complete scan of Reservation Status across all eligible upcoming dates."""
+        now = now_hkt or datetime.now(HKT)
+        rules = self.cfg.booking
+        takeover_ok = self.cfg.schedule.allow_session_takeover if allow_takeover is None else allow_takeover
+
+        if self._emu_mgr is not None:
+            self._emu_mgr.start()
+
+        reports: List[DateScanReport] = []
+        try:
+            if rules.ignore_existing_bookings:
+                booked_weeks: Set[str] = set()
+            else:
+                booked_weeks = self.store.get_booked_weeks(max_per_week=rules.max_bookings_per_week)
+                if sync_my_bookings:
+                    gb_xml = self._navigate_to_golf_booking(
+                        allow_relogin=allow_relogin, allow_takeover=takeover_ok
+                    )
+                    for ld in self._sync_my_bookings(gb_xml):
+                        wk = iso_week_key(ld)
+                        if wk not in booked_weeks and ld.weekday() in rules.allowed_weekdays:
+                            self.store.record_confirmed_booking(
+                                play_date=ld,
+                                course=rules.course,
+                                tee_time="MANUAL",
+                                players=rules.players,
+                                max_per_week=rules.max_bookings_per_week,
+                            )
+                            booked_weeks.add(wk)
+
+            target_dates = (
+                list(explicit_dates)
+                if explicit_dates is not None
+                else candidate_play_dates(now.date(), rules, booked_weeks, include_today=include_today)
+            )
+            if not target_dates:
+                logger.info("No eligible target dates to scan.")
+                return reports
+
+            screen_xml = self._open_reservation_status(allow_relogin=allow_relogin, allow_takeover=takeover_ok)
+            screen_xml = self._ensure_course_selected(screen_xml, rules.course)
+
+            for play_date in target_dates:
+                d_str = play_date.isoformat()
+                if f'text="{d_str}"' not in screen_xml:
+                    date_hdr = find_node_center(screen_xml, text="Date")
+                    tap_xy = (date_hdr[0] + 60, date_hdr[1] + 55) if date_hdr else (260, 355)
+                    self.adb.tap(*tap_xy, wait_s=1.2)
+                    menu_xml = self.adb.dump_xml()
+                    opts = parse_dropdown_options(menu_xml)
+                    if d_str not in opts:
+                        logger.info("Date %s not in Reservation Status dropdown yet.", d_str)
+                        self.adb.run("shell", "input", "keyevent", "4")
+                        time.sleep(1.0)
+                        continue
+                    self.adb.tap(*opts[d_str], wait_s=2.5)
+                    screen_xml = self.adb.dump_xml()
+
+                last_upd, all_slots = parse_reservation_status_xml(screen_xml, play_date, rules.course)
+                matching = filter_matching_slots(all_slots, self.cfg)
+                shot_path: Optional[str] = None
+
+                if matching:
+                    stamp = datetime.now(HKT).strftime("%Y%m%d_%H%M%S")
+                    shot_path = self.adb.screenshot(
+                        self.artifacts_dir / f"open_{d_str}_{rules.course}_{stamp}.png"
+                    )
+                    if send_alerts and self._alert_open_slots(play_date, matching, last_upd, shot_path):
+                        self._alerted_in_last_scan = True
+
+                reports.append(
+                    DateScanReport(
+                        play_date=play_date,
+                        course=rules.course,
+                        last_update=last_upd,
+                        all_slots=all_slots,
+                        matching_slots=matching,
+                        screenshot_path=shot_path,
+                    )
+                )
+            return reports
+        finally:
+            if self._emu_mgr is not None:
+                self._emu_mgr.stop()
+
+    def _alert_open_slots(
+        self,
+        play_date: date,
+        matching: List[TeeSlot],
+        last_update: str,
+        screenshot_path: Optional[str],
+    ) -> bool:
+        now_ts = time.time()
+        cooldown_s = float(self.cfg.schedule.alert_cooldown_minutes * 60)
+        fresh: List[TeeSlot] = []
+        for s in matching:
+            key = f"{play_date.isoformat()}|{s.course}|{s.tee_time}"
+            if self.store.should_alert_slot(key, now_ts, cooldown_s):
+                fresh.append(s)
+
+        if not fresh:
+            logger.info("Matching slot(s) on %s already alerted within cooldown.", play_date.isoformat())
+            return False
+
+        best = fresh[0]
+        summary_list = ", ".join(f"{s.tee_time} ({s.available_spots} open)" for s in fresh)
+        payload = AlertPayload(
+            status="spot_open",
+            play_date=play_date,
+            course=best.course,
+            tee_time=best.tee_time,
+            players=self.cfg.booking.players,
+            message=(
+                f"OPEN SPOT FOUND: {summary_list} on {play_date.isoformat()} ({play_date.strftime('%A')}) "
+                f"— {best.course} Course. Open JCKSC on your phone -> Golf Booking -> New Booking NOW! ({last_update})"
+            ),
+            screenshot_path=screenshot_path,
+        )
+        self.store.record_alert(payload)
+        self.notifier.send(f"OPEN SPOT: {best.course} {play_date.strftime('%a %d %b')} {best.tee_time}", payload)
+        for s in fresh:
+            self.store.mark_slot_alerted(f"{play_date.isoformat()}|{s.course}|{s.tee_time}", now_ts)
+        return True
+
+    def run_forever(self) -> None:
+        logger.info(
+            "Starting KSC Tee Monitor | Course=%s | Window=%s-%s | Hours=%s-%s HKT | AllowTakeover=%s",
+            self.cfg.booking.course,
+            self.cfg.booking.earliest_time,
+            self.cfg.booking.latest_time,
+            self.cfg.schedule.operating_hours_start,
+            self.cfg.schedule.operating_hours_end,
+            self.cfg.schedule.allow_session_takeover,
+        )
+        while True:
+            try:
+                now = datetime.now(HKT)
+                if not is_within_operating_hours(now, self.cfg.schedule):
+                    logger.debug("Outside monitor hours (%s HKT). Sleeping 300s.", now.strftime("%H:%M:%S"))
+                    time.sleep(300)
+                    continue
+
+                self._alerted_in_last_scan = False
+                reports = self.scan_once(
+                    now_hkt=now,
+                    allow_relogin=True,
+                    allow_takeover=self.cfg.schedule.allow_session_takeover,
+                )
+                total_matches = sum(len(r.matching_slots) for r in reports)
+                logger.info("Scan finished: checked %d date(s), %d matching open slot(s).", len(reports), total_matches)
+
+                if self._alerted_in_last_scan and self.cfg.schedule.post_alert_pause_minutes > 0:
+                    pause_s = self.cfg.schedule.post_alert_pause_minutes * 60
+                    logger.info(
+                        "Alert dispatched -> pausing %d min so you can book undisturbed on your phone.",
+                        self.cfg.schedule.post_alert_pause_minutes,
+                    )
+                    time.sleep(pause_s)
+                    continue
+
+                booked_weeks = (
+                    set()
+                    if self.cfg.booking.ignore_existing_bookings
+                    else self.store.get_booked_weeks(max_per_week=self.cfg.booking.max_bookings_per_week)
+                )
+                hot = is_in_hot_cancellation_window(now, self.cfg.booking, booked_weeks)
+                sleep_s = self.cfg.schedule.hot_window_poll_seconds if hot else self.cfg.schedule.poll_interval_seconds
+                time.sleep(sleep_s)
+            except SessionKickedOutError as exc:
+                pause_m = self.cfg.schedule.session_kicked_pause_minutes
+                logger.info("Phone session is active (%s) -> backing off %d min.", exc, pause_m)
+                time.sleep(max(60, pause_m * 60))
+            except KeyboardInterrupt:
+                logger.info("Monitor stopped by user.")
+                break
+            except Exception as exc:
+                logger.exception("Monitor scan error: %s", exc)
+                time.sleep(60)

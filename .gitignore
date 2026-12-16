@@ -1,0 +1,26 @@
+# Secrets & local state
+.env
+*.db
+*.sqlite
+*.sqlite3
+
+# Runtime & generated artifacts
+runtime/
+data/artifacts/
+data/logs/
+apks/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

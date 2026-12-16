@@ -1,0 +1,56 @@
+# KSC Tee-Time Availability Monitor Configuration
+# All dates and times operate in Asia/Hong_Kong (HKT, UTC+8).
+
+booking:
+  course: "South"                         # Target course: South | North | East
+  players: 1                              # Minimum open spots required (1 = alert on any 1, 2, 3, or 4 open spots)
+  # Acceptable tee-time window (HH:MM, 24-hour).
+  # Note: KSC South Course runs on 9-minute intervals (07:30, 07:39, 07:48, 07:57...).
+  earliest_time: "07:30"
+  latest_time: "07:48"
+  preferred_times: ["07:48", "07:39", "07:30"]
+  # Allowed weekdays: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
+  allowed_weekdays: [0, 1, 2, 3, 4, 5, 6]
+  weekday_priority: [1, 2, 3, 0, 4, 5, 6]
+  max_bookings_per_week: 1
+  # Set true to keep monitoring all upcoming dates even if you already booked a round this week.
+  # Set false to sync "My Bookings" and pause alerts for any week you already have a booking.
+  ignore_existing_bookings: true
+  advance_days: 7                         # KSC rolling 7-day booking window
+  # Skip specific dates you cannot play (YYYY-MM-DD):
+  exclude_dates: []
+
+driver:
+  android_avd_name: "ksc_avd"
+  android_port: 5560                      # Dedicated emulator port (leaves default 5554 untouched)
+  android_device_name: "emulator-5560"    # Or your USB phone's serial from `adb devices`
+  android_app_package: "hk.org.kscgolf.booking"
+  # Set true on Linux KVM server to boot ksc_avd on demand and shut it down after each scan.
+  # Set false if you use a USB Android phone or keep an Android Studio emulator open manually.
+  on_demand_emulator: true
+
+schedule:
+  timezone: "Asia/Hong_Kong"
+  poll_interval_seconds: 180              # Check every 3 minutes
+  hot_window_poll_seconds: 120            # Check every 2 minutes within 48h of a target morning
+  alert_cooldown_minutes: 30              # Do not re-alert the exact same slot within 30 minutes
+  post_alert_pause_minutes: 10            # Pause 10 min after alerting so you can book undisturbed on your phone
+  session_kicked_pause_minutes: 5         # If your phone is logged in, tap CANCEL and re-check every 5 min
+  # NEVER automatically terminate an active phone session or queue position (always taps CANCEL on takeover dialog)
+  allow_session_takeover: false
+  operating_hours_start: "09:00"
+  operating_hours_end: "20:00"            # Sleeps overnight from 20:00 to 09:00 HKT
+  # Optional HH:MM-HH:MM HKT blackout windows (default skips the 09:20-10:30 morning queue window)
+  blackout_windows:
+    - "09:20-10:30"
+
+storage:
+  db_path: "data/monitor.db"
+  artifacts_dir: "data/artifacts"
+
+notifications:
+  # Credentials live strictly in .env (chmod 600)
+  ntfy_enabled: true                      # Free instant iPhone/Android push (recommended)
+  gmail_enabled: false                    # Optional Gmail backup with live screenshot attached
+  whatsapp_enabled: false                 # Optional WhatsApp alerts
+  whatsapp_provider: "callmebot"          # "callmebot" | "twilio" | "meta_cloud"
