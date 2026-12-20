@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional
+from typing import Optional, Tuple
 
 HKT = timezone(timedelta(hours=8))
 
@@ -47,6 +47,7 @@ class AlertPayload:
     players: Optional[int] = None
     message: str = ""
     screenshot_path: Optional[str] = None
+    ntfy_actions: Tuple[str, ...] = ()
     timestamp_hkt: str = field(default_factory=lambda: datetime.now(HKT).isoformat())
 
 

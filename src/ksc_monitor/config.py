@@ -75,6 +75,7 @@ class ScheduleConfig:
     poll_interval_seconds: int = 180
     hot_window_poll_seconds: int = 120
     alert_cooldown_minutes: int = 30
+    alert_once_while_open: bool = True
     post_alert_pause_minutes: int = 10
     session_kicked_pause_minutes: int = 5
     allow_session_takeover: bool = False
@@ -96,6 +97,14 @@ class NotificationConfig:
     ntfy_enabled: bool = True
     ntfy_server: str = "https://ntfy.sh"
     ntfy_topic: str = ""
+    ntfy_cmd_topic: str = ""
+    ntfy_actions_enabled: bool = True
+
+    @property
+    def effective_ntfy_cmd_topic(self) -> str:
+        if self.ntfy_cmd_topic:
+            return self.ntfy_cmd_topic
+        return f"{self.ntfy_topic}-cmd" if self.ntfy_topic else ""
     gmail_enabled: bool = False
     gmail_from: str = ""
     gmail_to: str = ""
@@ -200,6 +209,7 @@ def load_config(
         poll_interval_seconds=int(s_raw.get("poll_interval_seconds", 180)),
         hot_window_poll_seconds=int(s_raw.get("hot_window_poll_seconds", 120)),
         alert_cooldown_minutes=int(s_raw.get("alert_cooldown_minutes", 30)),
+        alert_once_while_open=bool(s_raw.get("alert_once_while_open", True)),
         post_alert_pause_minutes=int(s_raw.get("post_alert_pause_minutes", 10)),
         session_kicked_pause_minutes=int(s_raw.get("session_kicked_pause_minutes", 5)),
         allow_session_takeover=bool(s_raw.get("allow_session_takeover", False)),
@@ -221,6 +231,8 @@ def load_config(
         ntfy_enabled=bool(n_raw.get("ntfy_enabled", True)),
         ntfy_server=os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/"),
         ntfy_topic=os.getenv("NTFY_TOPIC", "").strip(),
+        ntfy_cmd_topic=os.getenv("NTFY_CMD_TOPIC", "").strip(),
+        ntfy_actions_enabled=bool(n_raw.get("ntfy_actions_enabled", True)),
         gmail_enabled=bool(n_raw.get("gmail_enabled", False)),
         gmail_from=os.getenv("GMAIL_FROM", "").strip(),
         gmail_to=os.getenv("GMAIL_TO", "").strip(),

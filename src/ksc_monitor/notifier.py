@@ -6,9 +6,10 @@ import logging
 import smtplib
 import urllib.parse
 import urllib.request
+from datetime import date
 from email.message import EmailMessage
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 from .config import NotificationConfig
 from .models import AlertPayload
@@ -105,20 +106,28 @@ class Notifier:
             tags = "golf,rotating_light"
 
         safe_title = _sanitize_header(title)
+        actions_header = (
+            _sanitize_header("; ".join(payload.ntfy_actions[:3]))
+            if (self.cfg.ntfy_actions_enabled and payload.ntfy_actions)
+            else ""
+        )
         shot = Path(payload.screenshot_path) if payload.screenshot_path else None
         if shot is not None and shot.exists() and shot.is_file():
-            # Send ONE combined notification (text + embedded screenshot) instead of two pings.
+            # Send ONE combined notification (text + embedded screenshot + interactive buttons) instead of two pings.
             try:
+                put_headers = {
+                    "Title": safe_title,
+                    "Message": _format_ntfy_compact_message(payload),
+                    "Filename": _sanitize_header(shot.name),
+                    "Priority": priority,
+                    "Tags": tags,
+                }
+                if actions_header:
+                    put_headers["Actions"] = actions_header
                 img_req = urllib.request.Request(
                     url,
                     data=shot.read_bytes(),
-                    headers={
-                        "Title": safe_title,
-                        "Message": _format_ntfy_compact_message(payload),
-                        "Filename": _sanitize_header(shot.name),
-                        "Priority": priority,
-                        "Tags": tags,
-                    },
+                    headers=put_headers,
                     method="PUT",
                 )
                 with urllib.request.urlopen(img_req, timeout=25) as resp:
@@ -129,20 +138,87 @@ class Notifier:
             except Exception as exc:
                 logger.warning("Combined ntfy image push failed (%s); falling back to text-only push.", exc)
 
+        post_headers = {
+            "Title": safe_title,
+            "Priority": priority,
+            "Tags": tags,
+        }
+        if actions_header:
+            post_headers["Actions"] = actions_header
         req = urllib.request.Request(
             url,
             data=body.encode("utf-8"),
-            headers={
-                "Title": safe_title,
-                "Priority": priority,
-                "Tags": tags,
-            },
+            headers=post_headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=20) as resp:
             if resp.status >= 400:
                 raise RuntimeError(f"ntfy HTTP {resp.status}")
         logger.info("Sent ntfy push notification to topic %s", self.cfg.ntfy_topic)
+
+    def build_slot_ntfy_actions(
+        self,
+        play_date: date,
+        course: str,
+        tee_times: Sequence[str],
+        pause_minutes: int = 30,
+    ) -> Tuple[str, ...]:
+        """Build up to 3 interactive iPhone/Android ntfy HTTP action buttons."""
+        cmd_topic = self.cfg.effective_ntfy_cmd_topic
+        if not (self.cfg.ntfy_enabled and self.cfg.ntfy_actions_enabled and cmd_topic):
+            return ()
+        cmd_url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(cmd_topic, safe='')}"
+        d_str = play_date.isoformat()
+        times_clean = [t.strip() for t in tee_times if t.strip()]
+        if not times_clean:
+            return ()
+        times_token = "+".join(times_clean)
+        ignore_label = f"Ignore {times_clean[0]}" if len(times_clean) == 1 else f"Ignore {len(times_clean)} slots"
+        day_label = f"Skip {play_date.strftime('%a %d %b')}"
+        return (
+            f"http, {ignore_label}, {cmd_url}, method=POST, body=ignore_slots|{d_str}|{course}|{times_token}, clear=true",
+            f"http, {day_label}, {cmd_url}, method=POST, body=skip_date|{d_str}, clear=true",
+            f"http, Taking it ({pause_minutes}m), {cmd_url}, method=POST, body=pause|{pause_minutes}, clear=true",
+        )
+
+    def build_test_ntfy_actions(self) -> Tuple[str, ...]:
+        cmd_topic = self.cfg.effective_ntfy_cmd_topic
+        if not (self.cfg.ntfy_enabled and self.cfg.ntfy_actions_enabled and cmd_topic):
+            return ()
+        cmd_url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(cmd_topic, safe='')}"
+        return (
+            f"http, Ignore (test), {cmd_url}, method=POST, body=test_ack|ignore, clear=true",
+            f"http, Skip Day (test), {cmd_url}, method=POST, body=test_ack|skip_day, clear=true",
+            f"http, Taking it (test), {cmd_url}, method=POST, body=test_ack|pause, clear=true",
+        )
+
+    def poll_ntfy_commands(self, since_ts: int) -> List[Tuple[str, int, str]]:
+        """Poll private ntfy command topic over outbound HTTPS for user button taps."""
+        cmd_topic = self.cfg.effective_ntfy_cmd_topic
+        if not (self.cfg.ntfy_enabled and self.cfg.ntfy_actions_enabled and cmd_topic):
+            return []
+        since_param = str(max(1, int(since_ts)))
+        url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(cmd_topic, safe='')}/json?poll=1&since={since_param}"
+        req = urllib.request.Request(url, method="GET")
+        out: List[Tuple[str, int, str]] = []
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if obj.get("event") != "message":
+                continue
+            msg_id = str(obj.get("id") or "").strip()
+            msg_time = int(obj.get("time") or 0)
+            msg_body = str(obj.get("message") or "").strip()
+            if msg_id and msg_body:
+                out.append((msg_id, msg_time, msg_body))
+        return out
 
     def _send_gmail(self, subject: str, body: str, screenshot_path: Optional[str] = None) -> None:
         if not (self.cfg.gmail_from and self.cfg.gmail_to and self.cfg.gmail_app_password):

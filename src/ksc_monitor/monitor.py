@@ -493,6 +493,123 @@ class ReservationStatusMonitor:
             logger.info("Pruned %d artifact file(s) older than %d days.", removed, retention_days)
         return removed
 
+    def process_remote_commands(self) -> List[str]:
+        """Poll private ntfy command topic for user button taps (ignore_slots, skip_date, pause)."""
+        if not (self.cfg.notifications.ntfy_enabled and self.cfg.notifications.ntfy_actions_enabled):
+            return []
+        now_sec = int(time.time())
+        saved_since = self.store.get_kv("ntfy_cmd_since_ts", "")
+        if not saved_since:
+            since_ts = max(1, now_sec - 600)
+            self.store.set_kv("ntfy_cmd_since_ts", str(since_ts))
+        else:
+            try:
+                since_ts = max(1, int(saved_since) - 5)
+            except ValueError:
+                since_ts = max(1, now_sec - 600)
+
+        try:
+            cmds = self.notifier.poll_ntfy_commands(since_ts=since_ts)
+        except Exception as exc:
+            logger.debug("ntfy command poll skipped (%s)", exc)
+            return []
+
+        applied: List[str] = []
+        max_seen_ts = since_ts
+        for cmd_id, msg_time, raw_msg in cmds:
+            if msg_time > max_seen_ts:
+                max_seen_ts = msg_time
+            if self.store.is_cmd_processed(cmd_id):
+                continue
+            desc = self._apply_remote_command(raw_msg)
+            self.store.mark_cmd_processed(cmd_id, raw_msg)
+            if desc:
+                logger.info("Applied phone action button: %s", desc)
+                applied.append(desc)
+
+        if max_seen_ts > since_ts:
+            self.store.set_kv("ntfy_cmd_since_ts", str(max_seen_ts))
+        return applied
+
+    def _apply_remote_command(self, raw_msg: str) -> Optional[str]:
+        parts = [p.strip() for p in raw_msg.strip().split("|")]
+        if not parts or not parts[0]:
+            return None
+        action = parts[0].lower()
+
+        if action == "ignore_slot" and len(parts) >= 4:
+            key = f"{parts[1]}|{parts[2]}|{normalize_time_str(parts[3])}"
+            self.store.ignore_slot(key, reason="ntfy_button")
+            return f"Ignored slot {key}"
+
+        if action == "ignore_slots" and len(parts) >= 4:
+            d_str, course = parts[1], parts[2]
+            times = [normalize_time_str(t) for t in parts[3].split("+") if t.strip()]
+            keys = []
+            for t in times:
+                k = f"{d_str}|{course}|{t}"
+                self.store.ignore_slot(k, reason="ntfy_button")
+                keys.append(k)
+            return f"Ignored slot(s): {', '.join(keys)}"
+
+        if action == "skip_date" and len(parts) >= 2:
+            d_obj = date.fromisoformat(parts[1])
+            self.store.ignore_date(d_obj.isoformat(), reason="ntfy_button")
+            return f"Skipped entire date {d_obj.isoformat()}"
+
+        if action == "pause" and len(parts) >= 2:
+            try:
+                mins = max(1, min(240, int(parts[1])))
+            except ValueError:
+                mins = 30
+            self.store.set_paused_until(time.time() + mins * 60)
+            return f"Paused monitor for {mins} min (user taking tee time)"
+
+        if action == "unignore_all":
+            removed = self.store.clear_all_ignores()
+            return f"Cleared {removed} ignored slot/date rule(s)"
+
+        if action == "test_ack":
+            label = parts[1] if len(parts) >= 2 else "ok"
+            return f"Verified test button tap ({label}) — no real slots muted"
+
+        logger.warning("Ignoring unknown ntfy command: %r", raw_msg)
+        return None
+
+    def _sleep_with_command_polling(self, total_seconds: float, chunk_seconds: float = 30.0) -> None:
+        """Sleep for total_seconds while polling remote phone button taps every ~30s."""
+        end_ts = time.time() + max(0.0, total_seconds)
+        while True:
+            remaining = end_ts - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(chunk_seconds, remaining))
+            self.process_remote_commands()
+
+    def _record_window_slot_states(
+        self,
+        play_date: date,
+        course: str,
+        all_slots: Sequence[TeeSlot],
+        now_ts: float,
+    ) -> Set[str]:
+        """Update open/full state for every slot in the target time window.
+
+        Returns the set of slot_keys that transitioned from full/unseen -> open on this scan.
+        """
+        rules = self.cfg.booking
+        earliest = time_to_minutes(rules.earliest_time)
+        latest = time_to_minutes(rules.latest_time)
+        newly_opened: Set[str] = set()
+        for s in all_slots:
+            if not (earliest <= s.minutes_from_midnight <= latest):
+                continue
+            key = f"{play_date.isoformat()}|{course}|{s.tee_time}"
+            is_open_now = s.available_spots >= rules.players
+            if self.store.update_slot_state(key, is_open_now, s.available_spots, now_ts):
+                newly_opened.add(key)
+        return newly_opened
+
     def _ensure_logged_in(
         self,
         xml: str,
@@ -740,6 +857,7 @@ class ReservationStatusMonitor:
         rules = self.cfg.booking
         takeover_ok = self.cfg.schedule.allow_session_takeover if allow_takeover is None else allow_takeover
         self._prune_old_artifacts()
+        self.process_remote_commands()
 
         if self._emu_mgr is not None:
             self._emu_mgr.start()
@@ -766,13 +884,17 @@ class ReservationStatusMonitor:
                             )
                             booked_weeks.add(wk)
 
-            target_dates = (
-                list(explicit_dates)
-                if explicit_dates is not None
-                else candidate_play_dates(now.date(), rules, booked_weeks, include_today=include_today)
-            )
+            if explicit_dates is not None:
+                target_dates = list(explicit_dates)
+            else:
+                ignored_dates = self.store.get_ignored_dates()
+                target_dates = [
+                    d
+                    for d in candidate_play_dates(now.date(), rules, booked_weeks, include_today=include_today)
+                    if d not in ignored_dates
+                ]
             if not target_dates:
-                logger.info("No eligible target dates to scan.")
+                logger.info("No eligible (non-skipped) target dates to scan.")
                 return reports
 
             screen_xml = self._open_reservation_status(allow_relogin=allow_relogin, allow_takeover=takeover_ok)
@@ -799,9 +921,16 @@ class ReservationStatusMonitor:
                     last_upd, all_slots, matching, shot_path, screen_xml = self._scan_date_slots_with_scroll(
                         screen_xml, play_date, course
                     )
+                    newly_opened = self._record_window_slot_states(play_date, course, all_slots, time.time())
 
                     if matching and send_alerts:
-                        if self._alert_open_slots(play_date, matching, last_upd, shot_path):
+                        if self._alert_open_slots(
+                            play_date,
+                            matching,
+                            last_upd,
+                            shot_path,
+                            newly_opened_keys=newly_opened,
+                        ):
                             self._alerted_in_last_scan = True
 
                     reports.append(
@@ -825,22 +954,40 @@ class ReservationStatusMonitor:
         matching: List[TeeSlot],
         last_update: str,
         screenshot_path: Optional[str],
+        newly_opened_keys: Optional[Set[str]] = None,
     ) -> bool:
+        d_str = play_date.isoformat()
+        if self.store.is_date_ignored(d_str):
+            logger.info("Date %s was skipped by user -> suppressing alert.", d_str)
+            return False
+
         now_ts = time.time()
         cooldown_s = float(self.cfg.schedule.alert_cooldown_minutes * 60)
+        alert_once = bool(self.cfg.schedule.alert_once_while_open)
         fresh: List[TeeSlot] = []
         for s in matching:
-            key = f"{play_date.isoformat()}|{s.course}|{s.tee_time}"
+            key = f"{d_str}|{s.course}|{s.tee_time}"
+            if self.store.is_slot_ignored(key):
+                logger.info("Slot %s was ignored by user -> suppressing alert.", key)
+                continue
+            if alert_once and newly_opened_keys is not None and key not in newly_opened_keys:
+                logger.info("Slot %s is still open from previous scan -> staying quiet.", key)
+                continue
             if self.store.should_alert_slot(key, now_ts, cooldown_s):
                 fresh.append(s)
 
         if not fresh:
-            logger.info("Matching slot(s) on %s already alerted within cooldown.", play_date.isoformat())
             return False
 
         best = fresh[0]
         spot_word = "spot" if best.available_spots == 1 else "spots"
         summary_list = ", ".join(f"{s.tee_time} ({s.available_spots} open)" for s in fresh)
+        ntfy_actions = self.notifier.build_slot_ntfy_actions(
+            play_date=play_date,
+            course=best.course,
+            tee_times=[s.tee_time for s in fresh],
+            pause_minutes=30,
+        )
         payload = AlertPayload(
             status="spot_open",
             play_date=play_date,
@@ -852,12 +999,13 @@ class ReservationStatusMonitor:
                 f"Open JCKSC -> New Booking NOW! ({last_update})"
             ),
             screenshot_path=screenshot_path,
+            ntfy_actions=ntfy_actions,
         )
         self.store.record_alert(payload)
         headline = f"OPEN: {play_date.strftime('%a %d %b')} - {best.course} {best.tee_time} ({best.available_spots} {spot_word})"
         self.notifier.send(headline, payload)
         for s in fresh:
-            self.store.mark_slot_alerted(f"{play_date.isoformat()}|{s.course}|{s.tee_time}", now_ts)
+            self.store.mark_slot_alerted(f"{d_str}|{s.course}|{s.tee_time}", now_ts)
         return True
 
     def run_forever(self) -> None:
@@ -875,10 +1023,18 @@ class ReservationStatusMonitor:
         while True:
             try:
                 self._maybe_reload_config()
+                self.process_remote_commands()
                 now = datetime.now(HKT)
+                paused_until = self.store.get_paused_until()
+                if paused_until > time.time():
+                    rem_s = paused_until - time.time()
+                    logger.info("Monitor paused by user action for %.1f more min.", rem_s / 60.0)
+                    self._sleep_with_command_polling(min(rem_s, 60.0))
+                    continue
+
                 if not is_within_operating_hours(now, self.cfg.schedule):
                     logger.debug("Outside monitor hours (%s HKT). Sleeping 300s.", now.strftime("%H:%M:%S"))
-                    time.sleep(300)
+                    self._sleep_with_command_polling(300)
                     continue
 
                 self._alerted_in_last_scan = False
@@ -907,7 +1063,7 @@ class ReservationStatusMonitor:
                         "Alert dispatched -> pausing %d min so you can book undisturbed on your phone.",
                         self.cfg.schedule.post_alert_pause_minutes,
                     )
-                    time.sleep(pause_s)
+                    self._sleep_with_command_polling(pause_s)
                     continue
 
                 booked_weeks = (
@@ -917,7 +1073,7 @@ class ReservationStatusMonitor:
                 )
                 hot = is_in_hot_cancellation_window(now, self.cfg.booking, booked_weeks)
                 sleep_s = self.cfg.schedule.hot_window_poll_seconds if hot else self.cfg.schedule.poll_interval_seconds
-                time.sleep(sleep_s)
+                self._sleep_with_command_polling(sleep_s)
             except SessionKickedOutError as exc:
                 pause_m = self.cfg.schedule.session_kicked_pause_minutes
                 logger.info("Phone session is active (%s) -> backing off %d min.", exc, pause_m)

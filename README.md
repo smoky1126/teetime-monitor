@@ -10,10 +10,12 @@ Instead of manually refreshing the JCKSC app all day hoping for a cancellation, 
 
 - **Read-Only Availability Monitoring:** Checks the official JCKSC app's native **Reservation Status** screen—no website scraping, no CAPTCHA/RoomQ bypassing, and no automated booking.
 - **Any Tee Time & Multi-Course Support:** Monitor one or multiple courses (`["South", "North"]` or all 3) and **any tee-time window** (morning, midday, or afternoon—automatically scrolls the grid only when needed).
-- **Single Combined Push Alert + Screenshot:**
-  - **`ntfy` (Recommended, Free, 20-second setup):** One crisp lock-screen alert (`OPEN: Thu 17 Dec - South 07:48 (2 spots)`) with the live screenshot embedded right inside the same notification.
+- **Single Combined Push Alert + One-Tap Phone Buttons:**
+  - **`ntfy` (Recommended, Free, 20-second setup):** One crisp lock-screen alert (`OPEN: Thu 17 Dec - South 07:48 (2 spots)`) with the live screenshot embedded inside it and **3 interactive buttons** right on the notification: **`Ignore 07:48`**, **`Skip Thu 17 Dec`**, and **`Taking it (30m)`** (zero firewall/port setup required).
   - **Gmail SMTP (Optional):** Email backup with the live screenshot attached.
   - **WhatsApp (Optional):** Supports CallMeBot, Twilio WhatsApp, or Meta Cloud API.
+- **No Repeat Nagging (`alert_once_while_open: true`):**
+  - Notifies you **once** when a slot flips from Full → Open, then stays silent while it remains open (only re-alerting if it gets booked and later re-opens as a brand-new cancellation—unless you tapped **Ignore**).
 - **Phone-Session Safe (`allow_session_takeover: false`):**
   - KSC only allows 1 device logged in at a time.
   - Whenever your phone is logged in, the monitor sees KSC's *"You have logged in with another device... [CANCEL] [OK]"* dialog, **always taps `CANCEL`** (never kicks you off your phone or drops your morning queue!), and re-checks every 5 minutes until you log out.
@@ -152,8 +154,10 @@ You do **not** need a Linux KVM server if you have a spare Android phone or run 
 | `schedule.operating_hours_start` / `end` | Active HKT hours (sleeps overnight) | `"09:00"` – `"20:00"` |
 | `schedule.blackout_windows` | HKT `HH:MM-HH:MM` ranges to skip scanning (e.g. morning 9:30 lineup) | `["09:20-10:30"]` |
 | `schedule.allow_session_takeover` | **Keep `false`!** Always taps `CANCEL` if your phone is logged in so it never kicks you out | `false` |
+| `schedule.alert_once_while_open` | Notify **once** when a slot opens; stay quiet while it stays open | `true` |
 | `schedule.failure_alert_threshold` | Watchdog push alert after N consecutive scan failures (`0` to disable) | `3` |
 | `schedule.artifact_retention_days` | Auto-delete old screenshots/debug files after N days | `14` |
+| `notifications.ntfy_actions_enabled` | Attach one-tap `Ignore` / `Skip Day` / `Taking it (30m)` buttons on `ntfy` alerts | `true` |
 
 Changes saved to `config/config.yaml` are **auto-reloaded on the next scan**—no restart required!
 
@@ -165,8 +169,12 @@ Changes saved to `config/config.yaml` are **auto-reloaded on the next scan**—n
 # Diagnose Python, KVM, ADB, AVD, .env, and alert setup
 ksc-monitor doctor
 
-# View configured targets & recent alerts
+# View configured targets, ignored rules & recent alerts
 ksc-monitor status
+
+# Undo an ignored slot or skipped date tapped from your phone
+ksc-monitor unignore --all
+ksc-monitor unignore --date 2026-12-22
 
 # Run one live scan immediately (no alerts sent)
 ksc-monitor scan-once --no-alerts

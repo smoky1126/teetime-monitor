@@ -111,11 +111,13 @@ def _run_init_wizard(base_dir: Path) -> int:
         yaml.safe_dump(raw, fh, sort_keys=False)
 
     env_path = base_dir / ".env"
+    cmd_topic = f"ksc-cmd-{secrets.token_hex(6)}"
     env_lines = [
         f"KSC_USERNAME={ksc_user}",
         f"KSC_PASSWORD={ksc_pass}",
         "NTFY_SERVER=https://ntfy.sh",
         f"NTFY_TOPIC={ntfy_topic}",
+        f"NTFY_CMD_TOPIC={cmd_topic}",
         f"GMAIL_FROM={gmail_addr}",
         f"GMAIL_TO={gmail_addr}",
         f"GMAIL_APP_PASSWORD={gmail_app_pw}",
@@ -251,8 +253,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_mon = sub.add_parser("monitor", help="Run 24/7 availability monitor (sleeps overnight)")
     p_mon.add_argument("--keep-emulator", action="store_true", help="Reuse already-running emulator/USB phone")
 
-    sub.add_parser("status", help="Show active config, target dates, and recent alerts")
-    sub.add_parser("test-notify", help="Send a test alert to your configured ntfy / Gmail / WhatsApp channels")
+    sub.add_parser("status", help="Show active config, target dates, ignored rules, and recent alerts")
+    p_unig = sub.add_parser("unignore", help="Undo ignored slot(s) or skipped date(s) tapped from phone buttons")
+    p_unig.add_argument("--all", action="store_true", help="Clear all ignored slots and skipped dates")
+    p_unig.add_argument("--date", default=None, help="Un-skip a specific YYYY-MM-DD date")
+    p_unig.add_argument("--slot", default=None, help="Un-ignore a specific slot key (YYYY-MM-DD|Course|HH:MM)")
+    sub.add_parser("test-notify", help="Send a test alert (with interactive buttons) to your configured channels")
 
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -324,12 +330,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Courses / Spots:  {', '.join(cfg.booking.target_courses)} / {cfg.booking.players}+")
         print(f"Time Window:      {cfg.booking.earliest_time}-{cfg.booking.latest_time} (Priority: {', '.join(cfg.booking.preferred_times)})")
         print(f"Exclude Dates:    {[d.isoformat() for d in cfg.booking.exclude_dates] or 'None'}")
+        print(f"Skipped Dates:    {[r['play_date'] for r in store.list_ignored_dates()] or 'None'}")
+        print(f"Ignored Slots:    {[r['slot_key'] for r in store.list_ignored_slots()] or 'None'}")
+        print(f"Alert Once Mode:  {cfg.schedule.alert_once_while_open} (ntfy buttons={cfg.notifications.ntfy_actions_enabled})")
         print(f"Operating Hours:  {cfg.schedule.operating_hours_start}-{cfg.schedule.operating_hours_end} HKT")
         print(f"Blackouts:        {cfg.schedule.blackout_windows or 'None'}")
         print(f"Candidate Dates:  {[d.isoformat() + ' (' + d.strftime('%a') + ')' for d in candidates] or 'None'}")
         print("\nRecent Alerts:")
         for a in store.list_alerts(limit=5):
             print(f"  - {a['timestamp_hkt']} | {a['play_date']} {a['tee_time']} {a['course']} | {a['message']}")
+        return 0
+
+    if args.command == "unignore":
+        removed = 0
+        if args.all:
+            removed += store.clear_all_ignores()
+        if args.date:
+            removed += store.unignore_date(args.date)
+        if args.slot:
+            removed += store.unignore_slot(args.slot)
+        if not (args.all or args.date or args.slot):
+            print("Specify --all, --date YYYY-MM-DD, or --slot YYYY-MM-DD|Course|HH:MM")
+            return 1
+        print(f"Removed {removed} ignored rule(s).")
         return 0
 
     if args.command == "test-notify":
@@ -339,9 +362,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             course=cfg.booking.course,
             tee_time=cfg.booking.primary_preferred_time,
             players=cfg.booking.players,
-            message="Test notification from KSC Tee-Time Monitor — alerts are working!",
+            message="Test notification with interactive buttons (safe to tap!).",
+            ntfy_actions=notifier.build_test_ntfy_actions(),
         )
-        channels = notifier.send("Test Notification", sample)
+        channels = notifier.send("Test Notification (Buttons Ready)", sample)
         print(f"Delivered via: {channels or ['log-only']}")
         return 0
 

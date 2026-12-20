@@ -35,7 +35,8 @@ schedule:
   timezone: "Asia/Hong_Kong"
   poll_interval_seconds: 180              # Check every 3 minutes
   hot_window_poll_seconds: 120            # Check every 2 minutes within 48h of a target morning
-  alert_cooldown_minutes: 30              # Do not re-alert the exact same slot within 30 minutes
+  alert_cooldown_minutes: 30              # Minimum anti-flap cooldown if a slot closes and re-opens
+  alert_once_while_open: true             # Alert ONCE when a slot opens; stay silent while it remains open
   post_alert_pause_minutes: 10            # Pause 10 min after alerting so you can book undisturbed on your phone
   session_kicked_pause_minutes: 5         # If your phone is logged in, tap CANCEL and re-check every 5 min
   # NEVER automatically terminate an active phone session or queue position (always taps CANCEL on takeover dialog)
@@ -55,6 +56,7 @@ storage:
 notifications:
   # Credentials live strictly in .env (chmod 600)
   ntfy_enabled: true                      # Free instant iPhone/Android push (recommended)
+  ntfy_actions_enabled: true              # One-tap phone buttons: Ignore slot / Skip day / Taking it (30m)
   gmail_enabled: false                    # Optional Gmail backup with live screenshot attached
   whatsapp_enabled: false                 # Optional WhatsApp alerts
   whatsapp_provider: "callmebot"          # "callmebot" | "twilio" | "meta_cloud"

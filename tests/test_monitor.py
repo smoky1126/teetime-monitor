@@ -353,6 +353,59 @@ class TestKscMonitor(unittest.TestCase):
             self.assertIn("Phone Safety", names)
             self.assertIn("ntfy Alerts", names)
 
+    def test_alert_once_while_open_and_interactive_ntfy_buttons(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                base_dir=Path(tmp),
+                booking=BookingRules(courses=["South"], players=1, earliest_time="07:30", latest_time="07:48"),
+                driver=DriverConfig(on_demand_emulator=False),
+                schedule=ScheduleConfig(alert_cooldown_minutes=0, alert_once_while_open=True),
+                storage=StorageConfig(db_path=str(Path(tmp) / "m.db"), artifacts_dir=str(Path(tmp) / "art")),
+                notifications=NotificationConfig(ntfy_enabled=True, ntfy_topic="demo-topic", ntfy_actions_enabled=True),
+                credentials=Credentials("u", "p"),
+            )
+            store = StateStore(Path(cfg.storage.db_path))
+            notifier = Notifier(cfg.notifications)
+            mon = ReservationStatusMonitor(cfg, store, notifier, manage_emulator=False)
+            play_date = date(2026, 12, 22)
+
+            sent = []
+            notifier.send = lambda title, payload: (sent.append((title, payload)), ["ntfy"])[1]  # type: ignore
+
+            # Scan 1: 07:48 opens -> alerts once with 3 buttons
+            open_slots = [TeeSlot(play_date, "South", "07:30", 0), TeeSlot(play_date, "South", "07:48", 2)]
+            newly = mon._record_window_slot_states(play_date, "South", open_slots, 1000.0)
+            self.assertTrue(mon._alert_open_slots(play_date, [open_slots[1]], "Last update", None, newly_opened_keys=newly))
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(len(sent[0][1].ntfy_actions), 3)
+
+            # Scan 2: still open -> silent!
+            newly2 = mon._record_window_slot_states(play_date, "South", open_slots, 5000.0)
+            self.assertFalse(mon._alert_open_slots(play_date, [open_slots[1]], "Last update", None, newly_opened_keys=newly2))
+            self.assertEqual(len(sent), 1)
+
+            # User taps Skip Day -> suppresses date permanently
+            ndjson = json.dumps({"id": "c1", "time": 6000, "event": "message", "message": "skip_date|2026-12-22"})
+
+            class DummyResp:
+                def read(self): return ndjson.encode("utf-8")
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            with mock.patch("urllib.request.urlopen", return_value=DummyResp()):
+                applied = mon.process_remote_commands()
+            self.assertEqual(len(applied), 1)
+            self.assertTrue(store.is_date_ignored("2026-12-22"))
+
+            # Full -> re-open on skipped date -> still muted!
+            full_slots = [TeeSlot(play_date, "South", "07:30", 0), TeeSlot(play_date, "South", "07:48", 0)]
+            mon._record_window_slot_states(play_date, "South", full_slots, 7000.0)
+            newly3 = mon._record_window_slot_states(play_date, "South", open_slots, 7500.0)
+            self.assertFalse(mon._alert_open_slots(play_date, [open_slots[1]], "Last update", None, newly_opened_keys=newly3))
+            self.assertEqual(len(sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
