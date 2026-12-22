@@ -223,9 +223,15 @@ class StateStore:
             conn.commit()
             return cur.rowcount
 
-    def list_ignored_slots(self) -> List[Dict[str, object]]:
+    def list_ignored_slots(self, profile_id: Optional[str] = None) -> List[Dict[str, object]]:
         with self._connect() as conn:
-            return [dict(r) for r in conn.execute("SELECT * FROM ignored_slots ORDER BY created_at_hkt DESC").fetchall()]
+            items = [dict(r) for r in conn.execute("SELECT * FROM ignored_slots ORDER BY created_at_hkt DESC").fetchall()]
+        if profile_id is None:
+            return items
+        if profile_id == "owner":
+            return [r for r in items if not str(r["slot_key"]).startswith("sub:")]
+        prefix = f"sub:{profile_id}|"
+        return [r for r in items if str(r["slot_key"]).startswith(prefix)]
 
     def ignore_date(self, play_date_str: str, reason: str = "user") -> None:
         now_str = datetime.now(HKT).isoformat()
@@ -248,8 +254,11 @@ class StateStore:
         out: Set[date] = set()
         with self._connect() as conn:
             for r in conn.execute("SELECT play_date FROM ignored_dates").fetchall():
+                raw = str(r["play_date"])
+                if raw.startswith("sub:"):
+                    continue
                 try:
-                    out.add(date.fromisoformat(str(r["play_date"])))
+                    out.add(date.fromisoformat(raw))
                 except ValueError:
                     pass
         return out
@@ -260,14 +269,28 @@ class StateStore:
             conn.commit()
             return cur.rowcount
 
-    def list_ignored_dates(self) -> List[Dict[str, object]]:
+    def list_ignored_dates(self, profile_id: Optional[str] = None) -> List[Dict[str, object]]:
         with self._connect() as conn:
-            return [dict(r) for r in conn.execute("SELECT * FROM ignored_dates ORDER BY play_date ASC").fetchall()]
+            items = [dict(r) for r in conn.execute("SELECT * FROM ignored_dates ORDER BY play_date ASC").fetchall()]
+        if profile_id is None:
+            return items
+        if profile_id == "owner":
+            return [r for r in items if not str(r["play_date"]).startswith("sub:")]
+        prefix = f"sub:{profile_id}|"
+        return [r for r in items if str(r["play_date"]).startswith(prefix)]
 
-    def clear_all_ignores(self) -> int:
+    def clear_all_ignores(self, profile_id: Optional[str] = None) -> int:
         with self._connect() as conn:
-            c1 = conn.execute("DELETE FROM ignored_slots").rowcount
-            c2 = conn.execute("DELETE FROM ignored_dates").rowcount
+            if profile_id is None:
+                c1 = conn.execute("DELETE FROM ignored_slots").rowcount
+                c2 = conn.execute("DELETE FROM ignored_dates").rowcount
+            elif profile_id == "owner":
+                c1 = conn.execute("DELETE FROM ignored_slots WHERE slot_key NOT LIKE 'sub:%'").rowcount
+                c2 = conn.execute("DELETE FROM ignored_dates WHERE play_date NOT LIKE 'sub:%'").rowcount
+            else:
+                prefix = f"sub:{profile_id}|%"
+                c1 = conn.execute("DELETE FROM ignored_slots WHERE slot_key LIKE ?", (prefix,)).rowcount
+                c2 = conn.execute("DELETE FROM ignored_dates WHERE play_date LIKE ?", (prefix,)).rowcount
             conn.commit()
             return c1 + c2
 
@@ -298,10 +321,31 @@ class StateStore:
             conn.commit()
 
     def get_paused_until(self) -> float:
+        return self.get_profile_paused_until("owner")
+
+    def set_paused_until(self, until_ts: float) -> None:
+        self.set_profile_paused_until("owner", until_ts)
+
+    def get_profile_paused_until(self, profile_id: str) -> float:
+        key = "paused_until_ts" if profile_id == "owner" else f"sub:{profile_id}|paused_until_ts"
         try:
-            return float(self.get_kv("paused_until_ts", "0"))
+            return float(self.get_kv(key, "0"))
         except ValueError:
             return 0.0
 
-    def set_paused_until(self, until_ts: float) -> None:
-        self.set_kv("paused_until_ts", str(float(until_ts)))
+    def set_profile_paused_until(self, profile_id: str, until_ts: float) -> None:
+        key = "paused_until_ts" if profile_id == "owner" else f"sub:{profile_id}|paused_until_ts"
+        self.set_kv(key, str(float(until_ts)))
+
+    def purge_subscriber(self, sub_id: str) -> int:
+        """Completely erase all persisted state, ignores, and cooldowns for a subscriber."""
+        prefix = f"sub:{sub_id}|%"
+        with self._connect() as conn:
+            total = 0
+            total += conn.execute("DELETE FROM alerted_slots WHERE slot_key LIKE ?", (prefix,)).rowcount
+            total += conn.execute("DELETE FROM slot_states WHERE slot_key LIKE ?", (prefix,)).rowcount
+            total += conn.execute("DELETE FROM ignored_slots WHERE slot_key LIKE ?", (prefix,)).rowcount
+            total += conn.execute("DELETE FROM ignored_dates WHERE play_date LIKE ?", (prefix,)).rowcount
+            total += conn.execute("DELETE FROM kv_state WHERE key LIKE ?", (prefix,)).rowcount
+            conn.commit()
+            return total

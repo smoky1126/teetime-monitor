@@ -7,11 +7,11 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .config import AppConfig, load_config
+from .config import AppConfig, SubscriberProfile, load_config
 from .models import AlertPayload, HKT, SessionKickedOutError, TeeSlot, iso_week_key, normalize_time_str, time_to_minutes
 from .notifier import Notifier
 from .planner import (
@@ -295,6 +295,41 @@ def filter_matching_slots(slots: Sequence[TeeSlot], cfg: AppConfig) -> List[TeeS
     return matched
 
 
+def filter_matching_slots_for_subscriber(
+    slots: Sequence[TeeSlot],
+    sub: SubscriberProfile,
+) -> List[TeeSlot]:
+    """Return open slots matching an isolated friend subscriber's rules (supporting weekday vs weekend windows)."""
+    if not sub.enabled:
+        return []
+    allowed_courses = {c.strip().lower() for c in sub.target_courses}
+    excluded = set(sub.exclude_dates)
+    pref_rank = {normalize_time_str(t): idx for idx, t in enumerate(sub.preferred_times)}
+
+    matched: List[TeeSlot] = []
+    for s in slots:
+        if s.course.strip().lower() not in allowed_courses:
+            continue
+        if s.available_spots < sub.players:
+            continue
+        if s.play_date.weekday() not in sub.allowed_weekdays:
+            continue
+        if s.play_date in excluded:
+            continue
+        start_t, end_t = sub.time_window_for_date(s.play_date)
+        if not (time_to_minutes(start_t) <= s.minutes_from_midnight <= time_to_minutes(end_t)):
+            continue
+        matched.append(s)
+
+    matched.sort(
+        key=lambda s: (
+            pref_rank.get(s.tee_time, 999),
+            s.minutes_from_midnight,
+        )
+    )
+    return matched
+
+
 def find_scrollview_swipe_coords(xml_text: str) -> Tuple[int, int, int, int]:
     """Return safe (x1, y1, x2, y2) swipe-up coordinates inside the Reservation Status ScrollView."""
     try:
@@ -493,15 +528,22 @@ class ReservationStatusMonitor:
             logger.info("Pruned %d artifact file(s) older than %d days.", removed, retention_days)
         return removed
 
-    def process_remote_commands(self) -> List[str]:
-        """Poll private ntfy command topic for user button taps (ignore_slots, skip_date, pause)."""
-        if not (self.cfg.notifications.ntfy_enabled and self.cfg.notifications.ntfy_actions_enabled):
-            return []
+    def _active_subscribers(self) -> List[SubscriberProfile]:
+        return [s for s in self.cfg.subscribers if s.enabled and s.ntfy_topic]
+
+    def _poll_profile_commands(
+        self,
+        *,
+        profile_id: str,
+        cmd_topic_override: Optional[str] = None,
+        actions_enabled_override: Optional[bool] = None,
+    ) -> List[str]:
+        since_key = "ntfy_cmd_since_ts" if profile_id == "owner" else f"sub:{profile_id}|ntfy_cmd_since_ts"
         now_sec = int(time.time())
-        saved_since = self.store.get_kv("ntfy_cmd_since_ts", "")
+        saved_since = self.store.get_kv(since_key, "")
         if not saved_since:
             since_ts = max(1, now_sec - 600)
-            self.store.set_kv("ntfy_cmd_since_ts", str(since_ts))
+            self.store.set_kv(since_key, str(since_ts))
         else:
             try:
                 since_ts = max(1, int(saved_since) - 5)
@@ -509,9 +551,13 @@ class ReservationStatusMonitor:
                 since_ts = max(1, now_sec - 600)
 
         try:
-            cmds = self.notifier.poll_ntfy_commands(since_ts=since_ts)
+            cmds = self.notifier.poll_ntfy_commands(
+                since_ts=since_ts,
+                cmd_topic_override=cmd_topic_override,
+                actions_enabled_override=actions_enabled_override,
+            )
         except Exception as exc:
-            logger.debug("ntfy command poll skipped (%s)", exc)
+            logger.debug("ntfy command poll skipped for %s (%s)", profile_id, exc)
             return []
 
         applied: List[str] = []
@@ -519,26 +565,46 @@ class ReservationStatusMonitor:
         for cmd_id, msg_time, raw_msg in cmds:
             if msg_time > max_seen_ts:
                 max_seen_ts = msg_time
-            if self.store.is_cmd_processed(cmd_id):
+            scoped_cmd_id = cmd_id if profile_id == "owner" else f"sub:{profile_id}|{cmd_id}"
+            if self.store.is_cmd_processed(scoped_cmd_id):
                 continue
-            desc = self._apply_remote_command(raw_msg)
-            self.store.mark_cmd_processed(cmd_id, raw_msg)
+            desc = self._apply_remote_command(raw_msg, profile_id=profile_id)
+            self.store.mark_cmd_processed(scoped_cmd_id, raw_msg)
             if desc:
-                logger.info("Applied phone action button: %s", desc)
-                applied.append(desc)
+                logger.info("Applied phone action button [%s]: %s", profile_id, desc)
+                applied.append(f"[{profile_id}] {desc}")
 
         if max_seen_ts > since_ts:
-            self.store.set_kv("ntfy_cmd_since_ts", str(max_seen_ts))
+            self.store.set_kv(since_key, str(max_seen_ts))
         return applied
 
-    def _apply_remote_command(self, raw_msg: str) -> Optional[str]:
+    def process_remote_commands(self) -> List[str]:
+        """Poll owner AND every active subscriber's isolated ntfy command topic."""
+        applied: List[str] = []
+        if self.cfg.notifications.ntfy_enabled and self.cfg.notifications.ntfy_actions_enabled:
+            applied.extend(self._poll_profile_commands(profile_id="owner"))
+        for sub in self._active_subscribers():
+            if sub.ntfy_actions_enabled and sub.effective_ntfy_cmd_topic:
+                applied.extend(
+                    self._poll_profile_commands(
+                        profile_id=sub.id,
+                        cmd_topic_override=sub.effective_ntfy_cmd_topic,
+                        actions_enabled_override=sub.ntfy_actions_enabled,
+                    )
+                )
+        return applied
+
+    def _apply_remote_command(self, raw_msg: str, *, profile_id: str = "owner") -> Optional[str]:
         parts = [p.strip() for p in raw_msg.strip().split("|")]
         if not parts or not parts[0]:
             return None
         action = parts[0].lower()
 
+        def scope(raw_key: str) -> str:
+            return raw_key if profile_id == "owner" else f"sub:{profile_id}|{raw_key}"
+
         if action == "ignore_slot" and len(parts) >= 4:
-            key = f"{parts[1]}|{parts[2]}|{normalize_time_str(parts[3])}"
+            key = scope(f"{parts[1]}|{parts[2]}|{normalize_time_str(parts[3])}")
             self.store.ignore_slot(key, reason="ntfy_button")
             return f"Ignored slot {key}"
 
@@ -547,14 +613,14 @@ class ReservationStatusMonitor:
             times = [normalize_time_str(t) for t in parts[3].split("+") if t.strip()]
             keys = []
             for t in times:
-                k = f"{d_str}|{course}|{t}"
+                k = scope(f"{d_str}|{course}|{t}")
                 self.store.ignore_slot(k, reason="ntfy_button")
                 keys.append(k)
             return f"Ignored slot(s): {', '.join(keys)}"
 
         if action == "skip_date" and len(parts) >= 2:
             d_obj = date.fromisoformat(parts[1])
-            self.store.ignore_date(d_obj.isoformat(), reason="ntfy_button")
+            self.store.ignore_date(scope(d_obj.isoformat()), reason="ntfy_button")
             return f"Skipped entire date {d_obj.isoformat()}"
 
         if action == "pause" and len(parts) >= 2:
@@ -562,18 +628,18 @@ class ReservationStatusMonitor:
                 mins = max(1, min(240, int(parts[1])))
             except ValueError:
                 mins = 30
-            self.store.set_paused_until(time.time() + mins * 60)
-            return f"Paused monitor for {mins} min (user taking tee time)"
+            self.store.set_profile_paused_until(profile_id, time.time() + mins * 60)
+            return f"Paused alerts for {mins} min (profile={profile_id})"
 
         if action == "unignore_all":
-            removed = self.store.clear_all_ignores()
+            removed = self.store.clear_all_ignores(profile_id=profile_id)
             return f"Cleared {removed} ignored slot/date rule(s)"
 
         if action == "test_ack":
             label = parts[1] if len(parts) >= 2 else "ok"
             return f"Verified test button tap ({label}) — no real slots muted"
 
-        logger.warning("Ignoring unknown ntfy command: %r", raw_msg)
+        logger.warning("Ignoring unknown ntfy command [%s]: %r", profile_id, raw_msg)
         return None
 
     def _sleep_with_command_polling(self, total_seconds: float, chunk_seconds: float = 30.0) -> None:
@@ -794,18 +860,36 @@ class ReservationStatusMonitor:
         self.adb.tap(*opts[target_label], wait_s=2.5)
         return self.adb.dump_xml()
 
+    def _effective_latest_minutes_for_scan(self, play_date: date, course: str) -> int:
+        course_l = course.strip().lower()
+        latest_vals: List[int] = []
+        if course_l in {c.strip().lower() for c in self.cfg.booking.target_courses}:
+            latest_vals.append(time_to_minutes(self.cfg.booking.latest_time))
+        for sub in self._active_subscribers():
+            if course_l not in {c.strip().lower() for c in sub.target_courses}:
+                continue
+            if play_date.weekday() not in sub.allowed_weekdays or play_date in set(sub.exclude_dates):
+                continue
+            if self.store.is_date_ignored(f"sub:{sub.id}|{play_date.isoformat()}"):
+                continue
+            _, end_t = sub.time_window_for_date(play_date)
+            latest_vals.append(time_to_minutes(end_t))
+        return max(latest_vals) if latest_vals else time_to_minutes(self.cfg.booking.latest_time)
+
     def _scan_date_slots_with_scroll(
         self,
         screen_xml: str,
         play_date: date,
         course: str,
-    ) -> Tuple[str, List[TeeSlot], List[TeeSlot], Optional[str], str]:
-        """Parse visible tee times and scroll down only if latest_time is below the current viewport."""
-        latest_min = time_to_minutes(self.cfg.booking.latest_time)
+    ) -> Tuple[str, List[TeeSlot], List[TeeSlot], Optional[str], Dict[str, str], str]:
+        """Parse visible tee times and scroll down only if any active profile needs times below the viewport."""
+        latest_min = self._effective_latest_minutes_for_scan(play_date, course)
         max_scrolls = max(0, int(self.cfg.driver.max_slot_scrolls))
+        active_subs = self._active_subscribers()
         merged: Dict[str, TeeSlot] = {}
         last_upd = ""
         shot_path: Optional[str] = None
+        sub_shots: Dict[str, str] = {}
         current_xml = screen_xml
         d_str = play_date.isoformat()
 
@@ -817,14 +901,22 @@ class ReservationStatusMonitor:
             for s in page_slots:
                 merged[s.tee_time] = s
 
-            # Capture screenshot on the first viewport where a matching open slot is actually visible
-            if shot_path is None:
-                page_matches = filter_matching_slots(page_slots, self.cfg)
-                if page_matches:
-                    stamp = datetime.now(HKT).strftime("%Y%m%d_%H%M%S")
-                    shot_path = self.adb.screenshot(
-                        self.artifacts_dir / f"open_{d_str}_{course}_{stamp}.png"
-                    )
+            page_shot: Optional[str] = None
+            if shot_path is None and filter_matching_slots(page_slots, self.cfg):
+                stamp = datetime.now(HKT).strftime("%Y%m%d_%H%M%S")
+                page_shot = self.adb.screenshot(
+                    self.artifacts_dir / f"open_{d_str}_{course}_{stamp}.png"
+                )
+                shot_path = page_shot
+
+            for sub in active_subs:
+                if sub.id not in sub_shots and filter_matching_slots_for_subscriber(page_slots, sub):
+                    if page_shot is None:
+                        stamp = datetime.now(HKT).strftime("%Y%m%d_%H%M%S")
+                        page_shot = self.adb.screenshot(
+                            self.artifacts_dir / f"open_{d_str}_{course}_{stamp}_p{step}.png"
+                        )
+                    sub_shots[sub.id] = page_shot
 
             max_seen = max((s.minutes_from_midnight for s in merged.values()), default=-1)
             if max_seen >= latest_min:
@@ -840,7 +932,98 @@ class ReservationStatusMonitor:
 
         all_slots = sorted(merged.values(), key=lambda s: s.minutes_from_midnight)
         matching = filter_matching_slots(all_slots, self.cfg)
-        return last_upd, all_slots, matching, shot_path, current_xml
+        return last_upd, all_slots, matching, shot_path, sub_shots, current_xml
+
+    def _dispatch_subscriber_alerts(
+        self,
+        play_date: date,
+        course: str,
+        all_slots: Sequence[TeeSlot],
+        last_update: str,
+        sub_shots: Dict[str, str],
+        now_ts: float,
+    ) -> int:
+        """Evaluate & dispatch isolated alerts for all enabled friend subscribers. Never affects owner state."""
+        sent_count = 0
+        d_str = play_date.isoformat()
+        cooldown_s = float(self.cfg.schedule.alert_cooldown_minutes * 60)
+        alert_once = bool(self.cfg.schedule.alert_once_while_open)
+
+        for sub in self._active_subscribers():
+            if course.strip().lower() not in {c.strip().lower() for c in sub.target_courses}:
+                continue
+            if play_date.weekday() not in sub.allowed_weekdays or play_date in set(sub.exclude_dates):
+                continue
+
+            start_t, end_t = sub.time_window_for_date(play_date)
+            start_m, end_m = time_to_minutes(start_t), time_to_minutes(end_t)
+            newly_opened: Set[str] = set()
+            for s in all_slots:
+                if not (start_m <= s.minutes_from_midnight <= end_m):
+                    continue
+                scoped_key = f"sub:{sub.id}|{d_str}|{course}|{s.tee_time}"
+                is_open_now = s.available_spots >= sub.players
+                if self.store.update_slot_state(scoped_key, is_open_now, s.available_spots, now_ts):
+                    newly_opened.add(scoped_key)
+
+            if self.store.get_profile_paused_until(sub.id) > now_ts:
+                continue
+            if self.store.is_date_ignored(f"sub:{sub.id}|{d_str}"):
+                continue
+
+            sub_matches = filter_matching_slots_for_subscriber(all_slots, sub)
+            if not sub_matches:
+                continue
+
+            fresh: List[TeeSlot] = []
+            for s in sub_matches:
+                scoped_key = f"sub:{sub.id}|{d_str}|{course}|{s.tee_time}"
+                if self.store.is_slot_ignored(scoped_key):
+                    continue
+                if alert_once and scoped_key not in newly_opened:
+                    continue
+                if self.store.should_alert_slot(scoped_key, now_ts, cooldown_s):
+                    fresh.append(s)
+
+            if not fresh:
+                continue
+
+            best = fresh[0]
+            spot_word = "spot" if best.available_spots == 1 else "spots"
+            summary_list = ", ".join(f"{s.tee_time} ({s.available_spots} open)" for s in fresh)
+            ntfy_actions = self.notifier.build_slot_ntfy_actions(
+                play_date=play_date,
+                course=best.course,
+                tee_times=[s.tee_time for s in fresh],
+                pause_minutes=30,
+                cmd_topic_override=sub.effective_ntfy_cmd_topic,
+                actions_enabled_override=sub.ntfy_actions_enabled,
+            )
+            payload = AlertPayload(
+                status="spot_open",
+                play_date=play_date,
+                course=best.course,
+                tee_time=best.tee_time,
+                players=sub.players,
+                message=(
+                    f"{best.course} {play_date.strftime('%a %d %b')}: {summary_list}. "
+                    f"Open JCKSC -> New Booking NOW! ({last_update})"
+                ),
+                screenshot_path=sub_shots.get(sub.id),
+                ntfy_actions=ntfy_actions,
+            )
+            headline = f"OPEN: {play_date.strftime('%a %d %b')} - {best.course} {best.tee_time} ({best.available_spots} {spot_word})"
+            if self.notifier.send_ntfy_only(
+                headline,
+                payload,
+                topic=sub.ntfy_topic,
+                actions_enabled=sub.ntfy_actions_enabled,
+            ):
+                sent_count += 1
+                logger.info("Sent isolated alert to subscriber '%s' for %s %s %s", sub.id, d_str, course, summary_list)
+                for s in fresh:
+                    self.store.mark_slot_alerted(f"sub:{sub.id}|{d_str}|{course}|{s.tee_time}", now_ts)
+        return sent_count
 
     def scan_once(
         self,
@@ -884,22 +1067,43 @@ class ReservationStatusMonitor:
                             )
                             booked_weeks.add(wk)
 
+            active_subs = self._active_subscribers()
             if explicit_dates is not None:
                 target_dates = list(explicit_dates)
             else:
                 ignored_dates = self.store.get_ignored_dates()
-                target_dates = [
+                owner_dates = [
                     d
                     for d in candidate_play_dates(now.date(), rules, booked_weeks, include_today=include_today)
                     if d not in ignored_dates
                 ]
+                date_set = set(owner_dates)
+                start_offset = 0 if include_today else 1
+                for sub in active_subs:
+                    sub_excl = set(sub.exclude_dates)
+                    for delta in range(start_offset, rules.advance_days + 1):
+                        d_cand = now.date() + timedelta(days=delta)
+                        if (
+                            d_cand.weekday() in sub.allowed_weekdays
+                            and d_cand not in sub_excl
+                            and not self.store.is_date_ignored(f"sub:{sub.id}|{d_cand.isoformat()}")
+                        ):
+                            date_set.add(d_cand)
+                target_dates = sorted(date_set)
             if not target_dates:
                 logger.info("No eligible (non-skipped) target dates to scan.")
                 return reports
 
+            all_courses: List[str] = []
+            seen_courses = set()
+            for c in list(rules.target_courses) + [sc for sub in active_subs for sc in sub.target_courses]:
+                if c.strip().lower() not in seen_courses:
+                    seen_courses.add(c.strip().lower())
+                    all_courses.append(c)
+
             screen_xml = self._open_reservation_status(allow_relogin=allow_relogin, allow_takeover=takeover_ok)
 
-            for course in rules.target_courses:
+            for course in all_courses:
                 screen_xml = self._ensure_course_selected(screen_xml, course)
 
                 for play_date in target_dates:
@@ -918,10 +1122,11 @@ class ReservationStatusMonitor:
                         self.adb.tap(*opts[d_str], wait_s=2.5)
                         screen_xml = self.adb.dump_xml()
 
-                    last_upd, all_slots, matching, shot_path, screen_xml = self._scan_date_slots_with_scroll(
+                    last_upd, all_slots, matching, shot_path, sub_shots, screen_xml = self._scan_date_slots_with_scroll(
                         screen_xml, play_date, course
                     )
-                    newly_opened = self._record_window_slot_states(play_date, course, all_slots, time.time())
+                    scan_ts = time.time()
+                    newly_opened = self._record_window_slot_states(play_date, course, all_slots, scan_ts)
 
                     if matching and send_alerts:
                         if self._alert_open_slots(
@@ -932,6 +1137,16 @@ class ReservationStatusMonitor:
                             newly_opened_keys=newly_opened,
                         ):
                             self._alerted_in_last_scan = True
+
+                    if send_alerts and active_subs:
+                        self._dispatch_subscriber_alerts(
+                            play_date,
+                            course,
+                            all_slots,
+                            last_upd,
+                            sub_shots,
+                            scan_ts,
+                        )
 
                     reports.append(
                         DateScanReport(

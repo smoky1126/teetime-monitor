@@ -60,3 +60,23 @@ notifications:
   gmail_enabled: false                    # Optional Gmail backup with live screenshot attached
   whatsapp_enabled: false                 # Optional WhatsApp alerts
   whatsapp_provider: "callmebot"          # "callmebot" | "twilio" | "meta_cloud"
+
+# Optional isolated friend alert profiles (each friend gets their own private ntfy topic + isolated Ignore/Skip/Pause state).
+# Friends never affect your alerts or pause your scans. Disable or remove anytime via `ksc-monitor subscriber disable/remove <id>`.
+subscribers: []
+# Example:
+# subscribers:
+#   - id: "friend1"
+#     name: "Friend Name"
+#     enabled: true
+#     courses: ["South"]
+#     players: 1
+#     weekday_earliest_time: "06:00"
+#     weekday_latest_time: "07:59"
+#     weekend_earliest_time: "06:00"
+#     weekend_latest_time: "09:59"
+#     allowed_weekdays: [0, 1, 2, 3, 4, 5, 6]
+#     exclude_dates: []
+#     ntfy_topic_env: "NTFY_TOPIC_FRIEND1"
+#     ntfy_cmd_topic_env: "NTFY_CMD_TOPIC_FRIEND1"
+#     ntfy_actions_enabled: true

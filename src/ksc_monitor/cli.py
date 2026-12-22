@@ -258,6 +258,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_unig.add_argument("--all", action="store_true", help="Clear all ignored slots and skipped dates")
     p_unig.add_argument("--date", default=None, help="Un-skip a specific YYYY-MM-DD date")
     p_unig.add_argument("--slot", default=None, help="Un-ignore a specific slot key (YYYY-MM-DD|Course|HH:MM)")
+    p_sub = sub.add_parser("subscriber", help="Manage isolated friend alert profiles (list / disable / enable / remove / test)")
+    p_sub.add_argument("action", choices=["list", "disable", "enable", "remove", "test"])
+    p_sub.add_argument("sub_id", nargs="?", default=None, help="Subscriber ID (e.g. friend1)")
     sub.add_parser("test-notify", help="Send a test alert (with interactive buttons) to your configured channels")
 
     args = parser.parse_args(argv)
@@ -330,9 +333,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Courses / Spots:  {', '.join(cfg.booking.target_courses)} / {cfg.booking.players}+")
         print(f"Time Window:      {cfg.booking.earliest_time}-{cfg.booking.latest_time} (Priority: {', '.join(cfg.booking.preferred_times)})")
         print(f"Exclude Dates:    {[d.isoformat() for d in cfg.booking.exclude_dates] or 'None'}")
-        print(f"Skipped Dates:    {[r['play_date'] for r in store.list_ignored_dates()] or 'None'}")
-        print(f"Ignored Slots:    {[r['slot_key'] for r in store.list_ignored_slots()] or 'None'}")
+        print(f"Skipped Dates:    {[r['play_date'] for r in store.list_ignored_dates(profile_id='owner')] or 'None'}")
+        print(f"Ignored Slots:    {[r['slot_key'] for r in store.list_ignored_slots(profile_id='owner')] or 'None'}")
         print(f"Alert Once Mode:  {cfg.schedule.alert_once_while_open} (ntfy buttons={cfg.notifications.ntfy_actions_enabled})")
+        if cfg.subscribers:
+            print("\nFriend Subscribers:")
+            for s in cfg.subscribers:
+                state = "ENABLED" if s.enabled else "DISABLED"
+                wday_s, wday_e = s.time_window_for_date(date(2026, 12, 21))
+                wknd_s, wknd_e = s.time_window_for_date(date(2026, 12, 26))
+                print(
+                    f"  - {s.id} ({s.name}) [{state}] | Courses={','.join(s.target_courses)} | "
+                    f"Spots={s.players}+ | Wkday={wday_s}-{wday_e}, Wknd={wknd_s}-{wknd_e} | "
+                    f"Topic={'set' if s.ntfy_topic else 'MISSING'}"
+                )
         print(f"Operating Hours:  {cfg.schedule.operating_hours_start}-{cfg.schedule.operating_hours_end} HKT")
         print(f"Blackouts:        {cfg.schedule.blackout_windows or 'None'}")
         print(f"Candidate Dates:  {[d.isoformat() + ' (' + d.strftime('%a') + ')' for d in candidates] or 'None'}")
@@ -344,7 +358,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "unignore":
         removed = 0
         if args.all:
-            removed += store.clear_all_ignores()
+            removed += store.clear_all_ignores(profile_id="owner")
         if args.date:
             removed += store.unignore_date(args.date)
         if args.slot:
@@ -354,6 +368,103 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         print(f"Removed {removed} ignored rule(s).")
         return 0
+
+    if args.command == "subscriber":
+        if args.action == "list":
+            if not cfg.subscribers:
+                print("No friend subscribers configured.")
+                return 0
+            for s in cfg.subscribers:
+                state = "ENABLED" if s.enabled else "DISABLED"
+                wday_s, wday_e = s.time_window_for_date(date(2026, 12, 21))
+                wknd_s, wknd_e = s.time_window_for_date(date(2026, 12, 26))
+                ig_s = len(store.list_ignored_slots(profile_id=s.id))
+                ig_d = len(store.list_ignored_dates(profile_id=s.id))
+                print(
+                    f"- {s.id} ({s.name}) [{state}] | Courses={','.join(s.target_courses)} | "
+                    f"Wkday={wday_s}-{wday_e}, Wknd={wknd_s}-{wknd_e} | "
+                    f"Topic={s.ntfy_topic or 'MISSING'} | Ignores={ig_s} slots, {ig_d} dates"
+                )
+            return 0
+
+        if not args.sub_id:
+            print(f"Specify a subscriber id: ksc-monitor subscriber {args.action} <id>")
+            return 1
+        target_id = args.sub_id.strip().lower()
+
+        if args.action == "test":
+            match = next((s for s in cfg.subscribers if s.id == target_id), None)
+            if not match:
+                print(f"Subscriber {target_id!r} not found.")
+                return 1
+            if not match.ntfy_topic:
+                print(f"Subscriber {target_id!r} has no ntfy topic configured in .env.")
+                return 1
+            sample = AlertPayload(
+                status="spot_open",
+                play_date=datetime.now(HKT).date(),
+                course=match.target_courses[0],
+                tee_time="07:48",
+                players=match.players,
+                message=f"Test alert for {match.name} — your private tee-time alerts are ready! (Safe to tap buttons.)",
+                ntfy_actions=notifier.build_test_ntfy_actions(
+                    cmd_topic_override=match.effective_ntfy_cmd_topic,
+                    actions_enabled_override=match.ntfy_actions_enabled,
+                ),
+            )
+            ok = notifier.send_ntfy_only(
+                f"Test Alert ({match.name})",
+                sample,
+                topic=match.ntfy_topic,
+                actions_enabled=match.ntfy_actions_enabled,
+            )
+            print("Delivered test alert via ntfy." if ok else "Failed to deliver test alert.")
+            return 0 if ok else 1
+
+        cfg_file = cfg.config_path or Path(args.config).resolve()
+        with cfg_file.open("r", encoding="utf-8") as fh:
+            raw_cfg = yaml.safe_load(fh) or {}
+        subs_raw = raw_cfg.get("subscribers") or []
+        found = None
+        for entry in subs_raw:
+            if isinstance(entry, dict) and str(entry.get("id") or "").strip().lower() == target_id:
+                found = entry
+                break
+        if found is None:
+            print(f"Subscriber {target_id!r} not found in {cfg_file}.")
+            return 1
+
+        if args.action in {"disable", "enable"}:
+            found["enabled"] = (args.action == "enable")
+            with cfg_file.open("w", encoding="utf-8") as fh:
+                yaml.safe_dump(raw_cfg, fh, sort_keys=False)
+            print(f"Subscriber {target_id!r} set to enabled={found['enabled']} (auto-reloads on next scan).")
+            return 0
+
+        if args.action == "remove":
+            env_keys_to_drop = {
+                str(found.get("ntfy_topic_env") or "").strip(),
+                str(found.get("ntfy_cmd_topic_env") or "").strip(),
+            } - {""}
+            raw_cfg["subscribers"] = [
+                e for e in subs_raw
+                if not (isinstance(e, dict) and str(e.get("id") or "").strip().lower() == target_id)
+            ]
+            with cfg_file.open("w", encoding="utf-8") as fh:
+                yaml.safe_dump(raw_cfg, fh, sort_keys=False)
+            if env_keys_to_drop and cfg.env_path and cfg.env_path.exists():
+                kept_lines = [
+                    ln for ln in cfg.env_path.read_text(encoding="utf-8").splitlines()
+                    if ln.split("=", 1)[0].strip() not in env_keys_to_drop
+                ]
+                cfg.env_path.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+                cfg.env_path.chmod(0o600)
+            purged = store.purge_subscriber(target_id)
+            print(
+                f"Completely erased subscriber {target_id!r} from config.yaml, .env, and SQLite "
+                f"({purged} state row(s) removed). Auto-reloads on next scan."
+            )
+            return 0
 
     if args.command == "test-notify":
         sample = AlertPayload(

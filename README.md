@@ -16,6 +16,8 @@ Instead of manually refreshing the JCKSC app all day hoping for a cancellation, 
   - **WhatsApp (Optional):** Supports CallMeBot, Twilio WhatsApp, or Meta Cloud API.
 - **No Repeat Nagging (`alert_once_while_open: true`):**
   - Notifies you **once** when a slot flips from Full → Open, then stays silent while it remains open (only re-alerting if it gets booked and later re-opens as a brand-new cancellation—unless you tapped **Ignore**).
+- **Isolated Multi-Friend Profiles (`subscribers:`):**
+  - Share your single scanner with non-technical golf friends—each friend gets their own private `ntfy` topic, custom weekday/weekend rules, and completely isolated **Ignore / Skip Day / Pause** buttons (nothing they tap ever affects your alerts). Disable or erase any friend in one command (`ksc-monitor subscriber disable/remove <id>`).
 - **Phone-Session Safe (`allow_session_takeover: false`):**
   - KSC only allows 1 device logged in at a time.
   - Whenever your phone is logged in, the monitor sees KSC's *"You have logged in with another device... [CANCEL] [OK]"* dialog, **always taps `CANCEL`** (never kicks you off your phone or drops your morning queue!), and re-checks every 5 minutes until you log out.
@@ -175,6 +177,12 @@ ksc-monitor status
 # Undo an ignored slot or skipped date tapped from your phone
 ksc-monitor unignore --all
 ksc-monitor unignore --date 2026-12-22
+
+# Manage optional friend subscriber profiles (zero setup for friends!)
+ksc-monitor subscriber list
+ksc-monitor subscriber test friend1
+ksc-monitor subscriber disable friend1
+ksc-monitor subscriber remove friend1
 
 # Run one live scan immediately (no alerts sent)
 ksc-monitor scan-once --no-alerts

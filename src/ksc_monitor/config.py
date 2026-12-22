@@ -129,6 +129,58 @@ class Credentials:
 
 
 @dataclass
+class SubscriberProfile:
+    """Isolated alert profile for a friend sharing the same workstation scanner."""
+
+    id: str
+    name: str = ""
+    enabled: bool = True
+    courses: List[str] = field(default_factory=lambda: ["South"])
+    players: int = 1
+    earliest_time: str = "07:30"
+    latest_time: str = "07:48"
+    weekday_earliest_time: Optional[str] = None
+    weekday_latest_time: Optional[str] = None
+    weekend_earliest_time: Optional[str] = None
+    weekend_latest_time: Optional[str] = None
+    preferred_times: List[str] = field(default_factory=list)
+    allowed_weekdays: List[int] = field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])
+    exclude_dates: List[date] = field(default_factory=list)
+    ntfy_topic_env: str = ""
+    ntfy_cmd_topic_env: str = ""
+    ntfy_topic: str = ""
+    ntfy_cmd_topic: str = ""
+    ntfy_actions_enabled: bool = True
+
+    @property
+    def target_courses(self) -> List[str]:
+        seen = set()
+        out: List[str] = []
+        for item in self.courses or ["South"]:
+            for part in str(item).split(","):
+                name = part.strip()
+                if name and name.lower() not in seen:
+                    seen.add(name.lower())
+                    out.append(name)
+        return out or ["South"]
+
+    @property
+    def effective_ntfy_cmd_topic(self) -> str:
+        if self.ntfy_cmd_topic:
+            return self.ntfy_cmd_topic
+        return f"{self.ntfy_topic}-cmd" if self.ntfy_topic else ""
+
+    def time_window_for_date(self, play_date: date) -> tuple:
+        if play_date.weekday() >= 5:
+            start = self.weekend_earliest_time or self.earliest_time
+            end = self.weekend_latest_time or self.latest_time
+        else:
+            start = self.weekday_earliest_time or self.earliest_time
+            end = self.weekday_latest_time or self.latest_time
+        return normalize_time_str(start), normalize_time_str(end)
+
+
+@dataclass
 class AppConfig:
     base_dir: Path
     booking: BookingRules
@@ -137,6 +189,7 @@ class AppConfig:
     storage: StorageConfig
     notifications: NotificationConfig
     credentials: Credentials
+    subscribers: List[SubscriberProfile] = field(default_factory=list)
     config_path: Optional[Path] = None
     env_path: Optional[Path] = None
 
@@ -255,6 +308,56 @@ def load_config(
         password=os.getenv("KSC_PASSWORD", "").strip(),
     )
 
+    subscribers: List[SubscriberProfile] = []
+    for item in (raw.get("subscribers") or []):
+        if not isinstance(item, dict):
+            continue
+        sub_id = str(item.get("id") or "").strip().lower()
+        if not sub_id:
+            continue
+        raw_sub_courses = item.get("courses")
+        if isinstance(raw_sub_courses, str):
+            sub_courses = [c.strip() for c in raw_sub_courses.split(",") if c.strip()]
+        elif isinstance(raw_sub_courses, list):
+            sub_courses = [str(c).strip() for c in raw_sub_courses if str(c).strip()]
+        else:
+            sub_courses = [str(item.get("course", "South")).strip()]
+        topic_env = str(item.get("ntfy_topic_env", "")).strip()
+        cmd_env = str(item.get("ntfy_cmd_topic_env", "")).strip()
+        resolved_topic = (
+            os.getenv(topic_env, "").strip() if topic_env else str(item.get("ntfy_topic", "")).strip()
+        )
+        resolved_cmd_topic = (
+            os.getenv(cmd_env, "").strip() if cmd_env else str(item.get("ntfy_cmd_topic", "")).strip()
+        )
+        wday_start = item.get("weekday_earliest_time")
+        wday_end = item.get("weekday_latest_time")
+        wknd_start = item.get("weekend_earliest_time")
+        wknd_end = item.get("weekend_latest_time")
+        subscribers.append(
+            SubscriberProfile(
+                id=sub_id,
+                name=str(item.get("name") or sub_id).strip(),
+                enabled=bool(item.get("enabled", True)),
+                courses=sub_courses or ["South"],
+                players=int(item.get("players", 1)),
+                earliest_time=normalize_time_str(str(item.get("earliest_time", wday_start or "06:00"))),
+                latest_time=normalize_time_str(str(item.get("latest_time", wday_end or "08:00"))),
+                weekday_earliest_time=normalize_time_str(str(wday_start)) if wday_start else None,
+                weekday_latest_time=normalize_time_str(str(wday_end)) if wday_end else None,
+                weekend_earliest_time=normalize_time_str(str(wknd_start)) if wknd_start else None,
+                weekend_latest_time=normalize_time_str(str(wknd_end)) if wknd_end else None,
+                preferred_times=[normalize_time_str(str(t)) for t in (item.get("preferred_times") or [])],
+                allowed_weekdays=[int(x) for x in item.get("allowed_weekdays", [0, 1, 2, 3, 4, 5, 6])],
+                exclude_dates=_parse_exclude_dates(item.get("exclude_dates")),
+                ntfy_topic_env=topic_env,
+                ntfy_cmd_topic_env=cmd_env,
+                ntfy_topic=resolved_topic,
+                ntfy_cmd_topic=resolved_cmd_topic,
+                ntfy_actions_enabled=bool(item.get("ntfy_actions_enabled", True)),
+            )
+        )
+
     return AppConfig(
         base_dir=base_dir,
         booking=booking,
@@ -263,6 +366,7 @@ def load_config(
         storage=storage,
         notifications=notifications,
         credentials=credentials,
+        subscribers=subscribers,
         config_path=cfg_path,
         env_path=resolved_env,
     )

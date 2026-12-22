@@ -89,10 +89,19 @@ class Notifier:
             logger.info("Notification (log only): %s | %s", title, payload.message)
         return delivered
 
-    def _send_ntfy(self, title: str, body: str, payload: AlertPayload) -> None:
-        if not self.cfg.ntfy_topic:
+    def _send_ntfy(
+        self,
+        title: str,
+        body: str,
+        payload: AlertPayload,
+        *,
+        topic_override: Optional[str] = None,
+        actions_enabled_override: Optional[bool] = None,
+    ) -> None:
+        topic = (topic_override or self.cfg.ntfy_topic).strip()
+        if not topic:
             raise ValueError("NTFY_TOPIC must be set in .env")
-        url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(self.cfg.ntfy_topic, safe='')}"
+        url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(topic, safe='')}"
 
         status = (payload.status or "").lower()
         if status == "watchdog_error":
@@ -106,14 +115,14 @@ class Notifier:
             tags = "golf,rotating_light"
 
         safe_title = _sanitize_header(title)
+        actions_on = self.cfg.ntfy_actions_enabled if actions_enabled_override is None else actions_enabled_override
         actions_header = (
             _sanitize_header("; ".join(payload.ntfy_actions[:3]))
-            if (self.cfg.ntfy_actions_enabled and payload.ntfy_actions)
+            if (actions_on and payload.ntfy_actions)
             else ""
         )
         shot = Path(payload.screenshot_path) if payload.screenshot_path else None
         if shot is not None and shot.exists() and shot.is_file():
-            # Send ONE combined notification (text + embedded screenshot + interactive buttons) instead of two pings.
             try:
                 put_headers = {
                     "Title": safe_title,
@@ -133,7 +142,7 @@ class Notifier:
                 with urllib.request.urlopen(img_req, timeout=25) as resp:
                     if resp.status >= 400:
                         raise RuntimeError(f"ntfy PUT HTTP {resp.status}")
-                logger.info("Sent combined ntfy push + screenshot to topic %s", self.cfg.ntfy_topic)
+                logger.info("Sent combined ntfy push + screenshot to topic %s", topic)
                 return
             except Exception as exc:
                 logger.warning("Combined ntfy image push failed (%s); falling back to text-only push.", exc)
@@ -154,7 +163,30 @@ class Notifier:
         with urllib.request.urlopen(req, timeout=20) as resp:
             if resp.status >= 400:
                 raise RuntimeError(f"ntfy HTTP {resp.status}")
-        logger.info("Sent ntfy push notification to topic %s", self.cfg.ntfy_topic)
+        logger.info("Sent ntfy push notification to topic %s", topic)
+
+    def send_ntfy_only(
+        self,
+        title: str,
+        payload: AlertPayload,
+        *,
+        topic: str,
+        actions_enabled: bool = True,
+    ) -> bool:
+        """Send an isolated ntfy alert directly to a specific subscriber topic."""
+        body = _format_text(title, payload)
+        try:
+            self._send_ntfy(
+                title,
+                body,
+                payload,
+                topic_override=topic,
+                actions_enabled_override=actions_enabled,
+            )
+            return True
+        except Exception as exc:
+            logger.error("Subscriber ntfy notification failed (%s): %s", topic, exc)
+            return False
 
     def build_slot_ntfy_actions(
         self,
@@ -162,10 +194,16 @@ class Notifier:
         course: str,
         tee_times: Sequence[str],
         pause_minutes: int = 30,
+        *,
+        cmd_topic_override: Optional[str] = None,
+        actions_enabled_override: Optional[bool] = None,
     ) -> Tuple[str, ...]:
         """Build up to 3 interactive iPhone/Android ntfy HTTP action buttons."""
-        cmd_topic = self.cfg.effective_ntfy_cmd_topic
-        if not (self.cfg.ntfy_enabled and self.cfg.ntfy_actions_enabled and cmd_topic):
+        actions_on = self.cfg.ntfy_actions_enabled if actions_enabled_override is None else actions_enabled_override
+        cmd_topic = (cmd_topic_override or self.cfg.effective_ntfy_cmd_topic).strip()
+        if not (actions_on and cmd_topic):
+            return ()
+        if cmd_topic_override is None and not self.cfg.ntfy_enabled:
             return ()
         cmd_url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(cmd_topic, safe='')}"
         d_str = play_date.isoformat()
@@ -181,9 +219,17 @@ class Notifier:
             f"http, Taking it ({pause_minutes}m), {cmd_url}, method=POST, body=pause|{pause_minutes}, clear=true",
         )
 
-    def build_test_ntfy_actions(self) -> Tuple[str, ...]:
-        cmd_topic = self.cfg.effective_ntfy_cmd_topic
-        if not (self.cfg.ntfy_enabled and self.cfg.ntfy_actions_enabled and cmd_topic):
+    def build_test_ntfy_actions(
+        self,
+        *,
+        cmd_topic_override: Optional[str] = None,
+        actions_enabled_override: Optional[bool] = None,
+    ) -> Tuple[str, ...]:
+        actions_on = self.cfg.ntfy_actions_enabled if actions_enabled_override is None else actions_enabled_override
+        cmd_topic = (cmd_topic_override or self.cfg.effective_ntfy_cmd_topic).strip()
+        if not (actions_on and cmd_topic):
+            return ()
+        if cmd_topic_override is None and not self.cfg.ntfy_enabled:
             return ()
         cmd_url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(cmd_topic, safe='')}"
         return (
@@ -192,10 +238,19 @@ class Notifier:
             f"http, Taking it (test), {cmd_url}, method=POST, body=test_ack|pause, clear=true",
         )
 
-    def poll_ntfy_commands(self, since_ts: int) -> List[Tuple[str, int, str]]:
+    def poll_ntfy_commands(
+        self,
+        since_ts: int,
+        *,
+        cmd_topic_override: Optional[str] = None,
+        actions_enabled_override: Optional[bool] = None,
+    ) -> List[Tuple[str, int, str]]:
         """Poll private ntfy command topic over outbound HTTPS for user button taps."""
-        cmd_topic = self.cfg.effective_ntfy_cmd_topic
-        if not (self.cfg.ntfy_enabled and self.cfg.ntfy_actions_enabled and cmd_topic):
+        actions_on = self.cfg.ntfy_actions_enabled if actions_enabled_override is None else actions_enabled_override
+        cmd_topic = (cmd_topic_override or self.cfg.effective_ntfy_cmd_topic).strip()
+        if not (actions_on and cmd_topic):
+            return []
+        if cmd_topic_override is None and not self.cfg.ntfy_enabled:
             return []
         since_param = str(max(1, int(since_ts)))
         url = f"{self.cfg.ntfy_server}/{urllib.parse.quote(cmd_topic, safe='')}/json?poll=1&since={since_param}"

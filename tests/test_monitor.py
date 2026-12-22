@@ -237,7 +237,7 @@ class TestKscMonitor(unittest.TestCase):
             swipes_am = []
             mon_am.adb.swipe = lambda *a, **kw: swipes_am.append(a)  # type: ignore
             mon_am.adb.screenshot = lambda dest: str(dest)  # type: ignore
-            _, _, matches_am, _, _ = mon_am._scan_date_slots_with_scroll(SAMPLE_GRID_XML, date(2026, 12, 18), "South")
+            _, _, matches_am, _, _, _ = mon_am._scan_date_slots_with_scroll(SAMPLE_GRID_XML, date(2026, 12, 18), "South")
             self.assertEqual(len(swipes_am), 0)
             self.assertEqual([s.tee_time for s in matches_am], ["07:48", "07:39"])
 
@@ -256,7 +256,7 @@ class TestKscMonitor(unittest.TestCase):
             mon_pm.adb.swipe = lambda *a, **kw: swipes_pm.append(a)  # type: ignore
             mon_pm.adb.dump_xml = lambda: afternoon_xml  # type: ignore
             mon_pm.adb.screenshot = lambda dest: str(dest)  # type: ignore
-            _, all_pm, matches_pm, shot_pm, _ = mon_pm._scan_date_slots_with_scroll(SAMPLE_GRID_XML, date(2026, 12, 18), "South")
+            _, all_pm, matches_pm, shot_pm, _, _ = mon_pm._scan_date_slots_with_scroll(SAMPLE_GRID_XML, date(2026, 12, 18), "South")
             self.assertEqual(len(swipes_pm), 1)
             self.assertEqual([s.tee_time for s in matches_pm], ["13:30"])
             self.assertEqual(matches_pm[0].available_spots, 3)
@@ -405,6 +405,67 @@ class TestKscMonitor(unittest.TestCase):
             newly3 = mon._record_window_slot_states(play_date, "South", open_slots, 7500.0)
             self.assertFalse(mon._alert_open_slots(play_date, [open_slots[1]], "Last update", None, newly_opened_keys=newly3))
             self.assertEqual(len(sent), 1)
+
+    def test_subscriber_isolation_and_weekday_weekend_windows(self) -> None:
+        from ksc_monitor.config import SubscriberProfile
+        from ksc_monitor.monitor import filter_matching_slots_for_subscriber
+
+        friend = SubscriberProfile(
+            id="friend1",
+            name="Golf Buddy",
+            enabled=True,
+            courses=["South"],
+            players=1,
+            weekday_earliest_time="06:00",
+            weekday_latest_time="07:59",
+            weekend_earliest_time="06:00",
+            weekend_latest_time="09:59",
+            ntfy_topic="ksc-golf-friend1-test",
+            ntfy_cmd_topic="ksc-cmd-friend1-test",
+        )
+        tue = date(2026, 12, 22)
+        sat = date(2026, 12, 26)
+        tue_slots = [TeeSlot(tue, "South", "07:48", 1), TeeSlot(tue, "South", "07:57", 2), TeeSlot(tue, "South", "08:06", 3)]
+        sat_slots = [TeeSlot(sat, "South", "07:48", 1), TeeSlot(sat, "South", "09:30", 1), TeeSlot(sat, "South", "10:06", 2)]
+        self.assertEqual([s.tee_time for s in filter_matching_slots_for_subscriber(tue_slots, friend)], ["07:48", "07:57"])
+        self.assertEqual([s.tee_time for s in filter_matching_slots_for_subscriber(sat_slots, friend)], ["07:48", "09:30"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                base_dir=Path(tmp),
+                booking=BookingRules(courses=["South"], players=1, earliest_time="07:30", latest_time="07:48"),
+                driver=DriverConfig(on_demand_emulator=False),
+                schedule=ScheduleConfig(alert_cooldown_minutes=0, alert_once_while_open=True),
+                storage=StorageConfig(db_path=str(Path(tmp) / "m.db"), artifacts_dir=str(Path(tmp) / "art")),
+                notifications=NotificationConfig(ntfy_enabled=True, ntfy_topic="owner-topic", ntfy_actions_enabled=True),
+                credentials=Credentials("u", "p"),
+                subscribers=[friend],
+            )
+            store = StateStore(Path(cfg.storage.db_path))
+            notifier = Notifier(cfg.notifications)
+            mon = ReservationStatusMonitor(cfg, store, notifier, manage_emulator=False)
+
+            owner_sent = []
+            sub_sent = []
+            notifier.send = lambda title, payload: (owner_sent.append(title), ["ntfy"])[1]  # type: ignore
+            notifier.send_ntfy_only = lambda title, payload, **kw: (sub_sent.append(kw["topic"]), True)[1]  # type: ignore
+
+            mon._apply_remote_command("ignore_slots|2026-12-22|South|07:48", profile_id="friend1")
+            mon._apply_remote_command("skip_date|2026-12-22", profile_id="friend1")
+            mon._apply_remote_command("pause|30", profile_id="friend1")
+
+            self.assertEqual(store.get_paused_until(), 0.0)
+            self.assertNotIn(tue, store.get_ignored_dates())
+            self.assertFalse(store.is_slot_ignored("2026-12-22|South|07:48"))
+
+            newly = mon._record_window_slot_states(tue, "South", tue_slots, 1000.0)
+            self.assertTrue(mon._alert_open_slots(tue, [tue_slots[0]], "Last update", None, newly_opened_keys=newly))
+            self.assertEqual(len(owner_sent), 1)
+            self.assertEqual(mon._dispatch_subscriber_alerts(tue, "South", tue_slots, "Last update", {}, 1000.0), 0)
+            self.assertEqual(len(sub_sent), 0)
+
+            self.assertGreater(store.purge_subscriber("friend1"), 0)
+            self.assertEqual(store.list_ignored_slots(profile_id="friend1"), [])
 
 
 if __name__ == "__main__":
