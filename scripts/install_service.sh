@@ -27,6 +27,7 @@ Environment=ANDROID_SDK_ROOT=${ANDROID_HOME}
 Environment=ANDROID_AVD_HOME=${ANDROID_AVD_HOME}
 Environment=PYTHONPATH=${PROJECT_DIR}/src
 ExecStart=${PYTHON_BIN} -m ksc_monitor monitor
+LimitNOFILE=65536
 Restart=on-failure
 RestartSec=30
 

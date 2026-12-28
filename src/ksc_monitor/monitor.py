@@ -363,14 +363,14 @@ class EmulatorManager:
         env["AVD_NAME"] = self.avd_name
         env["EMU_PORT"] = str(self.port)
         logger.info("Booting on-demand emulator %s on port %d...", self.avd_name, self.port)
-        subprocess.run(["bash", str(script)], env=env, check=True)
+        subprocess.run(["bash", str(script)], env=env, check=True, timeout=180)
 
     def stop(self) -> None:
         script = self.project_dir / "scripts" / "stop_emulator.sh"
         env = dict(os.environ)
         env["EMU_PORT"] = str(self.port)
         logger.info("Stopping on-demand emulator on port %d...", self.port)
-        subprocess.run(["bash", str(script)], env=env, check=False)
+        subprocess.run(["bash", str(script)], env=env, check=False, timeout=45)
 
 
 class AdbClient:
@@ -385,9 +385,9 @@ class AdbClient:
         )
         self.adb = sdk_adb if os.path.exists(sdk_adb) else "adb"
 
-    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    def run(self, *args: str, check: bool = True, timeout: int = 45) -> subprocess.CompletedProcess:
         cmd = [self.adb, "-s", self.serial, *args]
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check, timeout=timeout)
 
     def tap(self, x: int, y: int, wait_s: float = 1.5) -> None:
         self.run("shell", "input", "tap", str(x), str(y))
